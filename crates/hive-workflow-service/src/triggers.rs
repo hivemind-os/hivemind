@@ -301,7 +301,12 @@ impl TriggerManager {
                 while this.running.load(std::sync::atomic::Ordering::SeqCst) {
                     match event_rx.recv().await {
                         Some(envelope) => {
-                            this.evaluate_event(&envelope.topic, &envelope.payload).await;
+                            this.evaluate_event_with_id(
+                                &envelope.topic,
+                                &envelope.payload,
+                                Some(envelope.id),
+                            )
+                            .await;
                         }
                         None => break,
                     }
@@ -389,7 +394,15 @@ impl TriggerManager {
 
     /// Evaluate an incoming event against registered event-pattern and
     /// MCP notification triggers.
+    #[cfg(test)]
     async fn evaluate_event(&self, topic: &str, payload: &Value) {
+        self.evaluate_event_with_id(topic, payload, None).await;
+    }
+
+    /// Evaluate an incoming event with its stable bus/log `event_id` so
+    /// overlapping startup replay and live EventBus delivery deduplicate even
+    /// when `payload` has no `external_id`.
+    async fn evaluate_event_with_id(&self, topic: &str, payload: &Value, event_id: Option<u64>) {
         let triggers = self.triggers.read().await;
         // (definition_id, definition_name, version, inputs, mark_as_read_info)
         // mark_as_read_info: Option<(channel_id, external_id)>
@@ -588,27 +601,32 @@ impl TriggerManager {
         //
         // The `to_launch` vector may contain entries from different trigger
         // types (EventPattern, IncomingMessage, etc.) that matched the same
-        // event. Deduplicate by (definition_name, external_id) in memory and
+        // event. Deduplicate by (definition_name, dedup_key) in memory and
         // pass a `LaunchIdempotency::TriggerDedup` barrier into
         // `auto_launch_idempotent` so the `trigger_dedup_v2` insert and
         // `workflow_instances` insert commit atomically in a single SQLite
-        // transaction (eliminating crash-between-dedup-and-launch drops).
+        // transaction (eliminating crash-between-dedup-and-launch drops and
+        // overlapping startup replay/live delivery duplicates).
         let mut launch_dedup: HashSet<(String, String)> = HashSet::new();
         for (_definition_id, name, version, inputs, mark_info) in to_launch {
-            let idempotency = if let Some(ext_id) =
-                inputs.get("external_id").and_then(|v| v.as_str())
-            {
-                if !launch_dedup.insert((name.clone(), ext_id.to_string())) {
+            let dedup_key = inputs
+                .get("external_id")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| event_id.map(|id| format!("event:{id}")));
+
+            let idempotency = if let Some(key) = dedup_key {
+                if !launch_dedup.insert((name.clone(), key.clone())) {
                     info!(
                         definition = %name,
-                        external_id = ext_id,
+                        dedup_key = %key,
                         "skipping duplicate launch (cross-bucket dedup)"
                     );
                     continue;
                 }
                 Some(LaunchIdempotency::TriggerDedup {
                     definition_name: name.clone(),
-                    external_id: ext_id.to_string(),
+                    external_id: key,
                 })
             } else {
                 None
@@ -835,7 +853,7 @@ impl TriggerManager {
             info!(replayed, comm_events, since_ms, "replaying missed events");
         }
         for event in replay_events {
-            self.evaluate_event(&event.topic, &event.payload).await;
+            self.evaluate_event_with_id(&event.topic, &event.payload, Some(event.event_id)).await;
             let event_ts = event.timestamp_ms.min(u64::MAX as u128) as u64;
             max_seen_cursor = max_seen_cursor.max(event_ts.saturating_add(1));
         }
@@ -2485,6 +2503,53 @@ mod tests {
                 .get_cron_last_run("def-cron-idem", "1.0", "0 * * * * *")
                 .unwrap(),
             Some(1_700_000_000_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_event_without_external_id_deduplicates_across_replay_and_live() {
+        let bus = EventBus::new(128);
+        let svc = Arc::new(super::WorkflowService::in_memory().unwrap());
+        let shared_store = Arc::clone(svc.store());
+        let tm = TriggerManager::new(bus.clone(), Arc::clone(&shared_store));
+        tm.set_workflow_service(Arc::clone(&svc)).await;
+
+        let def = trigger_definition(
+            "def-ev-pat",
+            "user/ev-pattern-wf",
+            "1.0",
+            TriggerType::EventPattern {
+                topic: "custom.signal".to_string(),
+                filter: None,
+            },
+        );
+        let yaml = serde_yaml::to_string(&def).unwrap();
+        svc.save_definition(&yaml).await.unwrap();
+        tm.register_definition(&def).await;
+
+        // Payload intentionally omits `external_id`. Same stable event_id arriving
+        // via both startup replay and live EventBus must launch only once.
+        let payload = json!({"kind": "ping"});
+        tm.evaluate_event_with_id("custom.signal", &payload, Some(777)).await;
+        tm.evaluate_event_with_id("custom.signal", &payload, Some(777)).await;
+
+        let result = svc
+            .list_instances(&InstanceFilter {
+                statuses: vec![],
+                definition_names: vec!["user/ev-pattern-wf".to_string()],
+                definition_id: None,
+                parent_session_id: None,
+                parent_agent_id: None,
+                mode: None,
+                limit: None,
+                offset: None,
+                include_archived: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result.total, 1,
+            "overlapping replay and live delivery with same event_id must launch only once"
         );
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -72,6 +72,21 @@ impl From<LoopError> for TaskError {
     }
 }
 
+/// Provider callback returning the current [`hive_contracts::WorkspaceClassification`]
+/// for an agent's session so child file reads escalate `effective_data_class`.
+pub type WorkspaceClassificationProvider =
+    Arc<dyn Fn() -> hive_contracts::WorkspaceClassification + Send + Sync>;
+
+/// Structured completion snapshot published synchronously by `AgentRunner`
+/// before emitting broadcast telemetry.
+#[derive(Debug, Clone)]
+pub struct AgentCompletion {
+    pub generation: u64,
+    pub status: AgentStatus,
+    pub result: String,
+    pub terminal: bool,
+}
+
 #[derive(Clone)]
 pub struct AgentExecutionContext {
     pub loop_executor: Arc<LoopExecutor>,
@@ -93,6 +108,8 @@ pub struct AgentExecutionContext {
     pub session_persona_id: Option<String>,
     /// Shared CodeAct session registry for executor reuse in child agents.
     pub code_session_registry: Option<Arc<hive_code_executor::SessionRegistry>>,
+    /// Live workspace classification resolver for child agent file reads.
+    pub workspace_classification: Option<WorkspaceClassificationProvider>,
 }
 
 /// Handle held by the supervisor for each spawned agent.
@@ -126,10 +143,14 @@ pub struct AgentHandle {
     /// Shared monotonic high-water `DataClass` touched by this agent
     /// (verified by DataClassificationGate.tla).
     pub effective_data_class: Arc<AtomicU8>,
+    /// Monotonic counter incremented when a `Task` or `Feedback` message is
+    /// dispatched to this agent's inbox, allowing `wait_for_agent` to
+    /// distinguish prior completions from in-flight work.
+    pub dispatched_generation: Arc<AtomicU64>,
     /// Synchronous completion watch channel updated by `AgentRunner` before
     /// emitting broadcast telemetry so `wait_for_agent` never hangs on
     /// broadcast channel lag (verified by AgentSupervision.tla).
-    pub completion_tx: Arc<watch::Sender<Option<(u64, AgentStatus, String)>>>,
+    pub completion_tx: Arc<watch::Sender<Option<AgentCompletion>>>,
 }
 
 /// Runs a single agent as a Tokio task, processing messages from its inbox.
@@ -156,6 +177,8 @@ pub struct AgentRunner {
     pub knowledge_query_handler: Option<Arc<dyn KnowledgeQueryHandler>>,
     /// Shared CodeAct session registry for executor reuse across agent turns.
     pub code_session_registry: Option<Arc<hive_code_executor::SessionRegistry>>,
+    /// Live workspace classification resolver for child agent file reads.
+    workspace_classification: Option<WorkspaceClassificationProvider>,
     /// Accumulated multi-turn conversation history for keep_alive agents.
     conversation_history: Vec<CompletionMessage>,
     /// Token cancelled externally to interrupt in-flight work.
@@ -163,7 +186,7 @@ pub struct AgentRunner {
     /// Shared monotonic high-water `DataClass` touched by this agent.
     effective_data_class: Arc<AtomicU8>,
     /// Synchronous completion signal shared with `AgentHandle`.
-    completion_tx: Arc<watch::Sender<Option<(u64, AgentStatus, String)>>>,
+    completion_tx: Arc<watch::Sender<Option<AgentCompletion>>>,
 }
 
 impl AgentRunner {
@@ -191,6 +214,7 @@ impl AgentRunner {
             conversation_journal: None,
             knowledge_query_handler: None,
             code_session_registry: None,
+            workspace_classification: None,
             conversation_history: Vec::new(),
             cancellation_token: CancellationToken::new(),
             effective_data_class: initial_dc,
@@ -261,6 +285,7 @@ impl AgentRunner {
             conversation_journal: None,
             knowledge_query_handler: None,
             code_session_registry: None,
+            workspace_classification: None,
             conversation_history: Vec::new(),
             cancellation_token: CancellationToken::new(),
             effective_data_class: initial_dc,
@@ -279,25 +304,40 @@ impl AgentRunner {
         self.effective_data_class = effective_data_class;
     }
 
-    /// Share the supervisor's completion watch sender with this runner.
-    pub fn set_completion_tx(
+    /// Set the live workspace classification provider used when building
+    /// `LoopContext` for child agent turns.
+    pub fn set_workspace_classification_provider(
         &mut self,
-        completion_tx: Arc<watch::Sender<Option<(u64, AgentStatus, String)>>>,
+        provider: WorkspaceClassificationProvider,
     ) {
+        self.workspace_classification = Some(provider);
+    }
+
+    /// Share the supervisor's completion watch sender with this runner.
+    pub fn set_completion_tx(&mut self, completion_tx: Arc<watch::Sender<Option<AgentCompletion>>>) {
         self.completion_tx = completion_tx;
     }
 
-    fn notify_completion(&self, status: AgentStatus, result: &str) {
-        self.completion_tx.send_modify(|slot| {
-            let next_seq = slot.as_ref().map_or(1, |(seq, _, _)| seq + 1);
-            *slot = Some((next_seq, status, result.to_string()));
-        });
+    fn notify_completion(
+        &self,
+        generation: u64,
+        status: AgentStatus,
+        result: &str,
+        terminal: bool,
+    ) {
+        let _ = self.completion_tx.send_replace(Some(AgentCompletion {
+            generation,
+            status,
+            result: result.to_string(),
+            terminal,
+        }));
     }
 
     pub async fn run(mut self) {
         let agent_id = self.spec.id.clone();
         let mut paused = false;
         let mut messages_processed: u64 = 0;
+        let mut completed_generation: u64 = 0;
 
         self.emit(SupervisorEvent::AgentStatusChanged {
             agent_id: agent_id.clone(),
@@ -314,7 +354,12 @@ impl AgentRunner {
                     Err(_) => {
                         // Idle timeout elapsed
                         debug!(agent = %agent_id, timeout_secs = ?self.spec.idle_timeout_secs, "idle timeout elapsed, terminating");
-                        self.notify_completion(AgentStatus::Done, "Idle timeout");
+                        self.notify_completion(
+                            completed_generation,
+                            AgentStatus::Done,
+                            "Idle timeout",
+                            true,
+                        );
                         self.emit(SupervisorEvent::AgentStatusChanged {
                             agent_id: agent_id.clone(),
                             status: AgentStatus::Done,
@@ -336,7 +381,7 @@ impl AgentRunner {
             match msg {
                 AgentMessage::Control(ControlSignal::Kill) => {
                     debug!(agent = %agent_id, "received kill signal");
-                    self.notify_completion(AgentStatus::Done, "Killed");
+                    self.notify_completion(completed_generation, AgentStatus::Done, "Killed", true);
                     self.emit(SupervisorEvent::AgentStatusChanged {
                         agent_id: agent_id.clone(),
                         status: AgentStatus::Done,
@@ -363,7 +408,10 @@ impl AgentRunner {
                     });
                     continue;
                 }
-                _ if paused => {
+                msg if paused => {
+                    if matches!(msg, AgentMessage::Task { .. } | AgentMessage::Feedback { .. }) {
+                        completed_generation += 1;
+                    }
                     debug!(agent = %agent_id, "message dropped — agent is paused");
                     continue;
                 }
@@ -376,6 +424,7 @@ impl AgentRunner {
                     match self.execute_task(&agent_id, content, from.clone()).await {
                         Ok(result) => {
                             messages_processed += 1;
+                            completed_generation += 1;
                             // Route result back as feedback (non-executing) to prevent loops
                             if let Some(ref sender) = from {
                                 if sender != "user" {
@@ -395,7 +444,12 @@ impl AgentRunner {
                             } else {
                                 AgentStatus::Done
                             };
-                            self.notify_completion(completion_status.clone(), &result);
+                            self.notify_completion(
+                                completed_generation,
+                                completion_status,
+                                &result,
+                                !self.spec.keep_alive,
+                            );
                             self.emit(SupervisorEvent::AgentCompleted {
                                 agent_id: agent_id.clone(),
                                 result,
@@ -414,8 +468,14 @@ impl AgentRunner {
                             }
                         }
                         Err(error) if error.cancelled => {
+                            completed_generation += 1;
                             debug!(agent = %agent_id, "task cancelled");
-                            self.notify_completion(AgentStatus::Done, "Killed");
+                            self.notify_completion(
+                                completed_generation,
+                                AgentStatus::Done,
+                                "Killed",
+                                true,
+                            );
                             self.emit(SupervisorEvent::AgentStatusChanged {
                                 agent_id: agent_id.clone(),
                                 status: AgentStatus::Done,
@@ -428,7 +488,13 @@ impl AgentRunner {
                         }
                         Err(error) => {
                             messages_processed += 1;
-                            self.notify_completion(AgentStatus::Error, &error.message);
+                            completed_generation += 1;
+                            self.notify_completion(
+                                completed_generation,
+                                AgentStatus::Error,
+                                &error.message,
+                                !self.spec.keep_alive,
+                            );
                             self.emit(SupervisorEvent::AgentOutput {
                                 agent_id: agent_id.clone(),
                                 event: ReasoningEvent::Failed {
@@ -489,21 +555,58 @@ impl AgentRunner {
                     match self.execute_task(&agent_id, content, Some(from.clone())).await {
                         Ok(result) => {
                             messages_processed += 1;
+                            completed_generation += 1;
+                            let completion_status = if self.spec.keep_alive {
+                                AgentStatus::Waiting
+                            } else {
+                                AgentStatus::Done
+                            };
+                            self.notify_completion(
+                                completed_generation,
+                                completion_status,
+                                &result,
+                                !self.spec.keep_alive,
+                            );
                             self.emit(SupervisorEvent::AgentCompleted {
                                 agent_id: agent_id.clone(),
                                 result,
                             });
                         }
+                        Err(e) if e.cancelled => {
+                            completed_generation += 1;
+                            debug!(agent = %agent_id, "feedback task cancelled");
+                            self.notify_completion(
+                                completed_generation,
+                                AgentStatus::Done,
+                                "Killed",
+                                true,
+                            );
+                            self.emit(SupervisorEvent::AgentStatusChanged {
+                                agent_id: agent_id.clone(),
+                                status: AgentStatus::Done,
+                            });
+                            self.emit(SupervisorEvent::AgentCompleted {
+                                agent_id: agent_id.clone(),
+                                result: "Killed".to_string(),
+                            });
+                            return;
+                        }
                         Err(e) => {
+                            completed_generation += 1;
                             warn!(agent = %agent_id, error = %e.message, "feedback task failed");
+                            let err_result = format!(
+                                "[{}] feedback processing error: {}",
+                                self.spec.name, e.message
+                            );
+                            self.notify_completion(
+                                completed_generation,
+                                AgentStatus::Error,
+                                &err_result,
+                                !self.spec.keep_alive,
+                            );
                             self.emit(SupervisorEvent::AgentOutput {
                                 agent_id: agent_id.clone(),
-                                event: ReasoningEvent::Completed {
-                                    result: format!(
-                                        "[{}] feedback processing error: {}",
-                                        self.spec.name, e.message
-                                    ),
-                                },
+                                event: ReasoningEvent::Completed { result: err_result },
                             });
                         }
                     }
@@ -518,7 +621,7 @@ impl AgentRunner {
                             agent_id: agent_id.clone(),
                             status: AgentStatus::Done,
                         });
-                        break;
+                        return;
                     }
                 }
                 AgentMessage::Directive { ref content } => {
@@ -549,7 +652,7 @@ impl AgentRunner {
         }
 
         debug!(agent = %agent_id, messages_processed, "inbox closed");
-        self.notify_completion(AgentStatus::Done, "Inbox closed");
+        self.notify_completion(completed_generation, AgentStatus::Done, "Inbox closed", true);
         self.emit(SupervisorEvent::AgentStatusChanged {
             agent_id: agent_id.clone(),
             status: AgentStatus::Done,
@@ -774,7 +877,10 @@ impl AgentRunner {
                     .permissions
                     .clone()
                     .unwrap_or_else(|| Arc::new(Mutex::new(SessionPermissions::default()))),
-                workspace_classification: None,
+                workspace_classification: self
+                    .workspace_classification
+                    .as_ref()
+                    .map(|provider| Arc::new(provider())),
                 effective_data_class: Arc::clone(&self.effective_data_class),
                 connector_service: None,
                 shadow_mode: self.spec.shadow_mode,
@@ -1488,5 +1594,75 @@ mod tests {
             }
         }
         assert!(got_completed, "should produce AgentCompleted event");
+    }
+
+    #[test]
+    fn workspace_classification_provider_escalates_shared_effective_data_class() {
+        use hive_classification::DataClass;
+        use hive_contracts::WorkspaceClassification;
+        use hive_loop::{DataClassificationMiddleware, LoopMiddleware};
+        use hive_tools::ToolResult;
+
+        let (_inbox_tx, inbox_rx) = mpsc::channel(8);
+        let (event_tx, _) = broadcast::channel(8);
+        let shared_dc = Arc::new(AtomicU8::new(DataClass::Public.to_i64() as u8));
+
+        let mut runner = AgentRunner::new(
+            AgentSpec {
+                id: "wc-child".to_string(),
+                name: "WC Child".to_string(),
+                friendly_name: "wc_child".to_string(),
+                description: String::new(),
+                role: AgentRole::Researcher,
+                model: None,
+                preferred_models: None,
+                loop_strategy: None,
+                tool_execution_mode: None,
+                system_prompt: String::new(),
+                allowed_tools: vec![],
+                avatar: None,
+                color: None,
+                data_class: DataClass::Public,
+                keep_alive: false,
+                idle_timeout_secs: None,
+                tool_limits: None,
+                persona_id: None,
+                workflow_managed: false,
+                shadow_mode: false,
+            },
+            inbox_rx,
+            event_tx,
+        );
+        runner.set_effective_data_class(Arc::clone(&shared_dc));
+        runner.set_workspace_classification_provider(Arc::new(|| {
+            let mut wc = WorkspaceClassification::new(DataClass::Public);
+            wc.set_override("secrets.txt", DataClass::Restricted);
+            wc
+        }));
+
+        let router = ModelRouter::new();
+        let ctx = runner.build_loop_context(
+            "read secrets",
+            Arc::new(ToolRegistry::new()),
+            &router,
+            None,
+        );
+        assert!(ctx.workspace_classification().is_some());
+
+        let mw = DataClassificationMiddleware::new(None);
+        let res = mw
+            .after_tool_result(
+                &ctx,
+                "filesystem.read",
+                Some(&json!({"path": "secrets.txt"})),
+                ToolResult { output: json!({"content": "top secret"}), data_class: DataClass::Internal },
+            )
+            .unwrap();
+        assert_eq!(res.data_class, DataClass::Restricted);
+        assert_eq!(
+            DataClass::from_i64(shared_dc.load(AtomicOrdering::Acquire) as i64),
+            Some(DataClass::Restricted),
+            "reading a Restricted workspace file in a child runner must escalate shared effective_data_class"
+        );
     }
 }

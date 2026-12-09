@@ -300,9 +300,10 @@ pub(super) async fn handle_get_agent_result_tool(
         })?;
 
     // Propagate child agent's high-water data classification into the parent
-    // session before returning child output (verified by DataClassificationGate.tla).
-    let child_dc =
-        orchestrator.get_agent_data_class(agent_id.clone()).await.unwrap_or(DataClass::Internal);
+    // session before returning child output (fail-closed if classification lookup fails).
+    let child_dc = orchestrator.get_agent_data_class(agent_id.clone()).await.map_err(|detail| {
+        LoopError::ToolExecutionFailed { tool_id: call.tool_id.clone(), detail }
+    })?;
     context.escalate_data_class(child_dc);
 
     let mut output = serde_json::json!({
@@ -344,21 +345,31 @@ pub(super) async fn handle_wait_for_agent_tool(
     let wait_fut = orchestrator.wait_for_agent(agent_id.clone(), timeout_secs);
     tokio::pin!(wait_fut);
 
-    let (status, result) = tokio::select! {
+    let (status, result, was_preempted) = tokio::select! {
         res = &mut wait_fut => {
-            res.map_err(|detail| {
+            let (status, result) = res.map_err(|detail| {
                 LoopError::ToolExecutionFailed { tool_id: call.tool_id.clone(), detail }
-            })?
+            })?;
+            (status, result, false)
         }
         _ = poll_preempt_signal(preempt) => {
-            ("preempted".to_string(), Some("A new user message arrived; the wait was interrupted. The sub-agent is still running.".to_string()))
+            (
+                "preempted".to_string(),
+                Some("A new user message arrived; the wait was interrupted. The sub-agent is still running.".to_string()),
+                true,
+            )
         }
     };
 
     // Propagate child agent's high-water data classification into the parent
-    // session before returning child output (verified by DataClassificationGate.tla).
-    let child_dc =
-        orchestrator.get_agent_data_class(agent_id.clone()).await.unwrap_or(DataClass::Internal);
+    // session before returning child output (fail-closed if classification lookup fails).
+    let child_dc = if was_preempted || (status == "timeout" && result.is_none()) {
+        DataClass::Public
+    } else {
+        orchestrator.get_agent_data_class(agent_id.clone()).await.map_err(|detail| {
+            LoopError::ToolExecutionFailed { tool_id: call.tool_id.clone(), detail }
+        })?
+    };
     context.escalate_data_class(child_dc);
 
     let mut output = serde_json::json!({

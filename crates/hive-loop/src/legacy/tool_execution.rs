@@ -1051,4 +1051,194 @@ mod tests {
         assert_eq!(result.data_class, DataClass::Restricted);
         assert_eq!(context.effective_data_class(), DataClass::Restricted);
     }
+
+    #[tokio::test]
+    async fn child_agent_result_fails_closed_when_data_class_lookup_fails() {
+        use std::sync::atomic::{AtomicBool, AtomicU8};
+        use crate::legacy::{
+            AgentContext, AgentOrchestrator, BoxFuture, ConversationContext, RoutingConfig,
+            SecurityContext, ToolsContext,
+        };
+        use hive_contracts::{Persona, SessionPermissions};
+        use hive_tools::{ToolDefinition, ToolError, ToolRegistry};
+
+        struct MissingClassificationOrchestrator;
+        impl AgentOrchestrator for MissingClassificationOrchestrator {
+            fn spawn_agent(
+                &self,
+                _: Persona,
+                _: String,
+                _: Option<String>,
+                _: Option<String>,
+                _: DataClass,
+                _: Option<hive_model::ModelSelection>,
+                _: bool,
+                _: Option<std::path::PathBuf>,
+            ) -> BoxFuture<'_, Result<String, String>> {
+                Box::pin(async { Ok("child-1".into()) })
+            }
+            fn message_agent(
+                &self,
+                _: String,
+                _: String,
+                _: String,
+            ) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn message_session(&self, _: String, _: String) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn feedback_agent(
+                &self,
+                _: String,
+                _: String,
+                _: String,
+            ) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn list_agents(
+                &self,
+            ) -> BoxFuture<'_, Result<Vec<(String, String, String, String, Option<String>)>, String>>
+            {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn get_agent_result(
+                &self,
+                _: String,
+            ) -> BoxFuture<'_, Result<(String, Option<String>), String>> {
+                Box::pin(async { Ok(("done".into(), Some("potentially restricted".into()))) })
+            }
+            fn wait_for_agent(
+                &self,
+                _: String,
+                _: Option<u64>,
+            ) -> BoxFuture<'_, Result<(String, Option<String>), String>> {
+                Box::pin(async { Ok(("done".into(), Some("potentially restricted".into()))) })
+            }
+            fn get_agent_data_class(&self, _: String) -> BoxFuture<'_, Result<DataClass, String>> {
+                Box::pin(async { Err("agent 'child-1' not found".into()) })
+            }
+            fn kill_agent(&self, _: String) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct DummyTool(ToolDefinition);
+        impl hive_tools::Tool for DummyTool {
+            fn definition(&self) -> &ToolDefinition {
+                &self.0
+            }
+            fn execute(
+                &self,
+                _: serde_json::Value,
+            ) -> hive_tools::BoxFuture<'_, Result<ToolResult, ToolError>> {
+                Box::pin(async { unreachable!("intercepted by loop") })
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        for id in ["core.get_agent_result", "core.wait_for_agent"] {
+            registry
+                .register(Arc::new(DummyTool(ToolDefinition {
+                    id: id.into(),
+                    name: id.into(),
+                    description: id.into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    output_schema: None,
+                    channel_class: ChannelClass::LocalOnly,
+                    side_effects: false,
+                    approval: ToolApproval::Auto,
+                    annotations: hive_tools::ToolAnnotations {
+                        title: id.into(),
+                        read_only_hint: Some(true),
+                        destructive_hint: None,
+                        idempotent_hint: None,
+                        open_world_hint: None,
+                    },
+                })))
+                .unwrap();
+        }
+
+        let effective_dc = Arc::new(AtomicU8::new(DataClass::Public.to_i64() as u8));
+        let context = LoopContext {
+            conversation: ConversationContext {
+                session_id: "s1".into(),
+                message_id: "m1".into(),
+                prompt: String::new(),
+                prompt_content_parts: vec![],
+                history: vec![],
+                conversation_journal: None,
+                initial_tool_iterations: 0,
+            },
+            routing: RoutingConfig {
+                required_capabilities: std::collections::BTreeSet::new(),
+                preferred_models: None,
+                loop_strategy: None,
+                routing_decision: None,
+            },
+            security: SecurityContext {
+                data_class: DataClass::Public,
+                permissions: Arc::new(parking_lot::Mutex::new(SessionPermissions::new())),
+                workspace_classification: None,
+                effective_data_class: Arc::clone(&effective_dc),
+                connector_service: None,
+                shadow_mode: false,
+            },
+            tools_ctx: ToolsContext {
+                tools: Arc::new(registry),
+                skill_catalog: None,
+                knowledge_query_handler: None,
+                tool_execution_mode: ToolExecutionMode::default(),
+            },
+            agent: AgentContext {
+                persona: None,
+                agent_orchestrator: Some(Arc::new(MissingClassificationOrchestrator)),
+                workspace_path: None,
+                personas: vec![],
+                current_agent_id: None,
+                parent_agent_id: None,
+                keep_alive: false,
+                session_messaged: Arc::new(AtomicBool::new(false)),
+            },
+            tool_limits: hive_contracts::ToolLimitsConfig::default(),
+            code_act_config: hive_contracts::CodeActConfig::default(),
+            session_registry: None,
+            preempt_signal: None,
+            cancellation_token: None,
+        };
+
+        let res_get = execute_tool_call(
+            &context,
+            ToolCall {
+                tool_id: "core.get_agent_result".into(),
+                input: serde_json::json!({"agent_id": "child-1"}),
+            },
+            &[],
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(res_get, Err(LoopError::ToolExecutionFailed { .. })),
+            "get_agent_result must fail closed when data class lookup fails: {res_get:?}"
+        );
+
+        let res_wait = execute_tool_call(
+            &context,
+            ToolCall {
+                tool_id: "core.wait_for_agent".into(),
+                input: serde_json::json!({"agent_id": "child-1"}),
+            },
+            &[],
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(res_wait, Err(LoopError::ToolExecutionFailed { .. })),
+            "wait_for_agent must fail closed when data class lookup fails: {res_wait:?}"
+        );
+    }
 }

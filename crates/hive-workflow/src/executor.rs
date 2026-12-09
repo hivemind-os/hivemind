@@ -735,32 +735,10 @@ impl WorkflowEngine {
             auto_respond_interactions: false,
         };
 
-        // Persist and get the auto-assigned ID (atomically with idempotency
-        // barrier when provided).
-        let assigned_id = match idempotency {
-            Some(barrier) => match self.store.create_instance_idempotent(&instance, barrier)? {
-                Some(id) => id,
-                None => return Ok(None),
-            },
-            None => self.store.create_instance(&instance)?,
-        };
-        instance.id = assigned_id;
-
-        self.event_emitter
-            .emit(WorkflowEvent::InstanceCreated {
-                instance_id: instance.id,
-                definition_name: instance.definition.name.clone(),
-                parent_session_id: parent_session_id.clone(),
-                mode: instance.definition.mode,
-                execution_mode: instance.execution_mode,
-            })
-            .await;
-
-        self.event_emitter.emit(WorkflowEvent::InstanceStarted { instance_id: instance.id }).await;
-
-        // Complete trigger steps.
-        // If trigger_step_id is provided, only complete that specific trigger step.
-        // Otherwise (backward compat), complete all trigger steps.
+        // Validate trigger inputs and initialize trigger step states BEFORE
+        // persisting the instance so that (a) validation errors never commit an
+        // orphan dedup/cron barrier, and (b) the atomic insert commits a fully
+        // recoverable instance with trigger outputs already populated.
         for step in &instance.definition.steps.clone() {
             if let StepType::Trigger { trigger } = &step.step_type {
                 let should_complete = match &trigger_step_id {
@@ -807,12 +785,28 @@ impl WorkflowEngine {
             }
         }
 
-        // Persist after trigger setup
-        instance.updated_at_ms = now_ms();
-        {
-            let store = &self.store;
-            store.update_instance(&instance)?;
-        }
+        // Persist the fully-initialized instance and get the auto-assigned ID
+        // (atomically with idempotency barrier when provided).
+        let assigned_id = match idempotency {
+            Some(barrier) => match self.store.create_instance_idempotent(&instance, barrier)? {
+                Some(id) => id,
+                None => return Ok(None),
+            },
+            None => self.store.create_instance(&instance)?,
+        };
+        instance.id = assigned_id;
+
+        self.event_emitter
+            .emit(WorkflowEvent::InstanceCreated {
+                instance_id: instance.id,
+                definition_name: instance.definition.name.clone(),
+                parent_session_id: parent_session_id.clone(),
+                mode: instance.definition.mode,
+                execution_mode: instance.execution_mode,
+            })
+            .await;
+
+        self.event_emitter.emit(WorkflowEvent::InstanceStarted { instance_id: instance.id }).await;
 
         Ok(Some(instance))
     }
@@ -5536,5 +5530,107 @@ mod tests {
         drop(lock_b);
         engine.try_prune_instance_lock(42, &lock_c).await;
         assert!(!engine.instance_locks.read().await.contains_key(&42));
+    }
+
+    #[tokio::test]
+    async fn test_invalid_trigger_inputs_do_not_commit_idempotency_barrier() {
+        let def = WorkflowDefinition {
+            id: generate_workflow_id(),
+            name: "trigger-validate-before-barrier".into(),
+            version: "1.0".into(),
+            description: None,
+            variables: serde_json::json!({"type": "object", "properties": {}}),
+            steps: vec![StepDef {
+                id: "start".into(),
+                step_type: StepType::Trigger {
+                    trigger: TriggerDef {
+                        trigger_type: TriggerType::Manual {
+                            inputs: vec![],
+                            input_schema: Some(serde_json::json!({
+                                "type": "object",
+                                "required": ["required_field"],
+                                "properties": {
+                                    "required_field": { "type": "string" }
+                                }
+                            })),
+                        },
+                    },
+                },
+                outputs: HashMap::new(),
+                on_error: None,
+                next: vec![],
+                timeout_secs: None,
+                designer_x: None,
+                designer_y: None,
+            }],
+            output: None,
+            requested_tools: vec![],
+            permissions: vec![],
+            attachments: vec![],
+            tests: vec![],
+            mode: WorkflowMode::default(),
+            result_message: None,
+            bundled: false,
+            archived: false,
+            triggers_paused: false,
+        };
+
+        let store = Arc::new(WorkflowStore::in_memory().unwrap());
+        let executor = Arc::new(TestExecutor::new());
+        let emitter = Arc::new(TestEmitter::new());
+        let engine = Arc::new(WorkflowEngine::new(store.clone(), executor, emitter));
+
+        let barrier = LaunchIdempotency::TriggerDedup {
+            definition_name: def.name.clone(),
+            external_id: "evt-invalid-inputs".into(),
+        };
+
+        // Missing required_field must fail validation BEFORE committing dedup or instance.
+        let err = engine
+            .launch_background_idempotent(
+                def.clone(),
+                serde_json::json!({}),
+                "session-1".into(),
+                None,
+                vec![],
+                None,
+                None,
+                ExecutionMode::Normal,
+                Some(&barrier),
+            )
+            .await;
+        assert!(err.is_err(), "invalid trigger inputs should fail");
+        assert!(
+            !store.is_trigger_seen(&def.name, "evt-invalid-inputs").unwrap(),
+            "failed validation must not commit an orphan dedup entry"
+        );
+        assert_eq!(
+            store.list_instances(&InstanceFilter::default()).unwrap().total,
+            0,
+            "failed validation must not persist an incomplete instance"
+        );
+
+        // Retrying with valid inputs succeeds and persists trigger outputs atomically.
+        let id = engine
+            .launch_background_idempotent(
+                def.clone(),
+                serde_json::json!({"required_field": "ok"}),
+                "session-1".into(),
+                None,
+                vec![],
+                None,
+                None,
+                ExecutionMode::Normal,
+                Some(&barrier),
+            )
+            .await
+            .unwrap()
+            .expect("valid retry should succeed");
+        let persisted = store.get_instance(id).unwrap().unwrap();
+        assert_eq!(persisted.step_states["start"].status, StepStatus::Completed);
+        assert_eq!(
+            persisted.step_states["start"].outputs.as_ref().unwrap()["required_field"],
+            "ok"
+        );
     }
 }
