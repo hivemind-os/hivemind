@@ -298,6 +298,7 @@ pub(crate) async fn execute_tool_call(
     // to detect the violation to modify the approval dialog's reason text.
     let effective_dc = context.effective_data_class();
     let channel_violation = !definition.channel_class.allows(effective_dc);
+    let mut approved_for_dc: Option<DataClass> = None;
 
     if needs_approval || channel_violation {
         let reason = if channel_violation {
@@ -336,7 +337,10 @@ pub(crate) async fn execute_tool_call(
                 Ok(UserInteractionResponse {
                     payload: InteractionResponsePayload::ToolApproval { approved: true, .. },
                     ..
-                }) => { /* approved, continue to execute */ }
+                }) => {
+                    // User approved the prompt shown for `effective_dc`.
+                    approved_for_dc = Some(effective_dc);
+                }
                 _ => {
                     return Err(LoopError::ToolDenied {
                         tool_id: call.tool_id.clone(),
@@ -351,21 +355,22 @@ pub(crate) async fn execute_tool_call(
 
     // ── Connector output-class enforcement ─────────────────────────────
     // For comm.send_external_message, resolve the connector's output class
-    // and compare against the effective session data-class.  If the connector
-    // cannot handle the data sensitivity, trigger an approval dialog.
-    // This must remain inline because it uses the async interaction gate.
+    // and compare against the CURRENT effective session data-class (re-read
+    // after any approval wait).  If the connector cannot handle the data
+    // sensitivity, trigger an approval dialog.
     if call.tool_id == "comm.send_external_message" {
         if let Some(ref svc) = context.security.connector_service {
             let connector_id = call.input.get("connector_id").and_then(|v| v.as_str());
             let to = call.input.get("to").and_then(|v| v.as_str());
             if let (Some(cid), Some(dest)) = (connector_id, to) {
+                let current_dc = context.effective_data_class();
                 let output_class =
                     svc.resolve_output_class(cid, dest).unwrap_or(DataClass::Internal);
-                if output_class < effective_dc {
+                if output_class < current_dc {
                     let reason = format!(
                         "Connector '{}' is classified as {} (outbound) but this session \
                          contains {} data. Approve to send anyway.",
-                        cid, output_class, effective_dc
+                        cid, output_class, current_dc
                     );
 
                     if let (Some(tx), Some(gate)) = (event_tx.as_ref(), interaction_gate) {
@@ -391,13 +396,16 @@ pub(crate) async fn execute_tool_call(
                                 payload:
                                     InteractionResponsePayload::ToolApproval { approved: true, .. },
                                 ..
-                            }) => { /* user approved the override */ }
+                            }) => {
+                                approved_for_dc =
+                                    Some(approved_for_dc.map_or(current_dc, |a| a.max(current_dc)));
+                            }
                             _ => {
                                 return Err(LoopError::ToolDenied {
                                     tool_id: call.tool_id.clone(),
                                     reason: format!(
                                         "Blocked: cannot send {} data through {} connector '{}'",
-                                        effective_dc, output_class, cid
+                                        current_dc, output_class, cid
                                     ),
                                 });
                             }
@@ -493,10 +501,46 @@ pub(crate) async fn execute_tool_call(
     // Snapshot the tool input before it's moved into execute()
     let tool_input_snapshot = call.input.clone();
 
+    // Pre-execution TOCTOU guard (verified by DataClassificationGate.tla):
+    // if a parallel tool escalated `effective_data_class` while this call was
+    // waiting on approval, abort before executing outbound side effects unless
+    // the user's approval already covered the current classification level.
+    let current_dc = context.effective_data_class();
+    let approved_covers_current = approved_for_dc.is_some_and(|approved| approved >= current_dc);
+    if !definition.channel_class.allows(current_dc) && !approved_covers_current {
+        return Err(LoopError::ToolDenied {
+            tool_id: call.tool_id.clone(),
+            reason: format!(
+                "Blocked: session data classification escalated to {current_dc} before execution, \
+                 exceeding {} channel limit without approval for {current_dc}",
+                definition.channel_class
+            ),
+        });
+    }
+    if call.tool_id == "comm.send_external_message" && !approved_covers_current {
+        if let Some(ref svc) = context.security.connector_service {
+            let connector_id = call.input.get("connector_id").and_then(|v| v.as_str());
+            let to = call.input.get("to").and_then(|v| v.as_str());
+            if let (Some(cid), Some(dest)) = (connector_id, to) {
+                let output_class =
+                    svc.resolve_output_class(cid, dest).unwrap_or(DataClass::Internal);
+                if output_class < current_dc {
+                    return Err(LoopError::ToolDenied {
+                        tool_id: call.tool_id.clone(),
+                        reason: format!(
+                            "Blocked: session data classification escalated to {current_dc} before \
+                             execution, exceeding {output_class} connector '{cid}'"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     // Inform the tool of the effective session data-class so that
     // output-channel enforcement can compare the connector's class against
     // the true high-water mark of data the session has touched.
-    tool.set_session_data_class(context.effective_data_class());
+    tool.set_session_data_class(current_dc);
 
     let result = if let Some(ref token) = context.cancellation_token {
         tokio::select! {
@@ -703,5 +747,308 @@ mod tests {
         let result = cap_tool_output(&long_str);
         assert!(result.len() < long_str.len());
         assert!(result.contains("[output truncated"));
+    }
+
+    #[tokio::test]
+    async fn execute_tool_call_blocks_when_data_class_escalates_during_approval() {
+        use std::sync::atomic::{AtomicBool, AtomicU8};
+        use crate::legacy::{
+            AgentContext, ConversationContext, RoutingConfig, SecurityContext, ToolsContext,
+        };
+        use hive_contracts::SessionPermissions;
+        use hive_tools::{BoxFuture, Tool, ToolDefinition, ToolError, ToolRegistry};
+
+        struct RecordingPublicTool {
+            def: ToolDefinition,
+            executed: Arc<AtomicBool>,
+        }
+
+        impl Tool for RecordingPublicTool {
+            fn definition(&self) -> &ToolDefinition {
+                &self.def
+            }
+
+            fn execute(&self, _input: serde_json::Value) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
+                let executed = Arc::clone(&self.executed);
+                Box::pin(async move {
+                    executed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(ToolResult {
+                        output: serde_json::json!({"sent": true}),
+                        data_class: DataClass::Public,
+                    })
+                })
+            }
+        }
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let mut registry = ToolRegistry::new();
+        let def = ToolDefinition {
+            id: "external.post".into(),
+            name: "External Post".into(),
+            description: "Post externally".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            output_schema: None,
+            channel_class: ChannelClass::Public,
+            side_effects: true,
+            approval: ToolApproval::Ask,
+            annotations: hive_tools::ToolAnnotations {
+                title: "External Post".into(),
+                read_only_hint: None,
+                destructive_hint: None,
+                idempotent_hint: None,
+                open_world_hint: None,
+            },
+        };
+        registry
+            .register(Arc::new(RecordingPublicTool { def, executed: Arc::clone(&executed) }))
+            .unwrap();
+
+        let effective_dc = Arc::new(AtomicU8::new(DataClass::Public.to_i64() as u8));
+        let context = LoopContext {
+            conversation: ConversationContext {
+                session_id: "s1".into(),
+                message_id: "m1".into(),
+                prompt: String::new(),
+                prompt_content_parts: vec![],
+                history: vec![],
+                conversation_journal: None,
+                initial_tool_iterations: 0,
+            },
+            routing: RoutingConfig {
+                required_capabilities: std::collections::BTreeSet::new(),
+                preferred_models: None,
+                loop_strategy: None,
+                routing_decision: None,
+            },
+            security: SecurityContext {
+                data_class: DataClass::Public,
+                permissions: Arc::new(parking_lot::Mutex::new(SessionPermissions::new())),
+                workspace_classification: None,
+                effective_data_class: Arc::clone(&effective_dc),
+                connector_service: None,
+                shadow_mode: false,
+            },
+            tools_ctx: ToolsContext {
+                tools: Arc::new(registry),
+                skill_catalog: None,
+                knowledge_query_handler: None,
+                tool_execution_mode: ToolExecutionMode::Parallel,
+            },
+            agent: AgentContext {
+                persona: None,
+                agent_orchestrator: None,
+                workspace_path: None,
+                personas: vec![],
+                current_agent_id: None,
+                parent_agent_id: None,
+                keep_alive: false,
+                session_messaged: Arc::new(AtomicBool::new(false)),
+            },
+            tool_limits: hive_contracts::ToolLimitsConfig::default(),
+            code_act_config: hive_contracts::CodeActConfig::default(),
+            session_registry: None,
+            preempt_signal: None,
+            cancellation_token: None,
+        };
+
+        let gate = Arc::new(UserInteractionGate::new());
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
+
+        let gate_clone = Arc::clone(&gate);
+        let dc_clone = Arc::clone(&effective_dc);
+        let responder = tokio::spawn(async move {
+            while let Some(ev) = event_rx.recv().await {
+                if let LoopEvent::UserInteractionRequired { request_id, .. } = ev {
+                    // Simulate a parallel tool escalating session data class
+                    // to Restricted while this outbound call awaited approval.
+                    dc_clone.store(
+                        DataClass::Restricted.to_i64() as u8,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    gate_clone.respond(UserInteractionResponse {
+                        request_id,
+                        payload: InteractionResponsePayload::ToolApproval {
+                            approved: true,
+                            allow_session: false,
+                            allow_agent: false,
+                        },
+                    });
+                    break;
+                }
+            }
+        });
+
+        let call = ToolCall {
+            tool_id: "external.post".into(),
+            input: serde_json::json!({}),
+        };
+        let res = execute_tool_call(&context, call, &[], Some(&event_tx), Some(&gate), None).await;
+        responder.await.unwrap();
+
+        assert!(
+            matches!(res, Err(LoopError::ToolDenied { .. })),
+            "expected ToolDenied after escalation during approval wait, got: {res:?}"
+        );
+        assert!(
+            !executed.load(std::sync::atomic::Ordering::SeqCst),
+            "outbound tool must NOT execute after mid-approval escalation"
+        );
+    }
+
+    #[tokio::test]
+    async fn child_agent_result_propagates_high_water_data_class_to_parent() {
+        use std::sync::atomic::{AtomicBool, AtomicU8};
+        use crate::legacy::{
+            AgentContext, AgentOrchestrator, BoxFuture, ConversationContext, RoutingConfig,
+            SecurityContext, ToolsContext,
+        };
+        use hive_contracts::{Persona, SessionPermissions};
+        use hive_tools::{ToolDefinition, ToolError, ToolRegistry};
+
+        struct RestrictedChildOrchestrator;
+
+        impl AgentOrchestrator for RestrictedChildOrchestrator {
+            fn spawn_agent(
+                &self,
+                _: Persona,
+                _: String,
+                _: Option<String>,
+                _: Option<String>,
+                _: DataClass,
+                _: Option<hive_model::ModelSelection>,
+                _: bool,
+                _: Option<std::path::PathBuf>,
+            ) -> BoxFuture<'_, Result<String, String>> {
+                Box::pin(async { Ok("child-1".into()) })
+            }
+            fn message_agent(
+                &self,
+                _: String,
+                _: String,
+                _: String,
+            ) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn message_session(&self, _: String, _: String) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn feedback_agent(
+                &self,
+                _: String,
+                _: String,
+                _: String,
+            ) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn list_agents(
+                &self,
+            ) -> BoxFuture<'_, Result<Vec<(String, String, String, String, Option<String>)>, String>>
+            {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn get_agent_result(
+                &self,
+                _: String,
+            ) -> BoxFuture<'_, Result<(String, Option<String>), String>> {
+                Box::pin(async { Ok(("done".into(), Some("secret contents".into()))) })
+            }
+            fn get_agent_data_class(&self, _: String) -> BoxFuture<'_, Result<DataClass, String>> {
+                Box::pin(async { Ok(DataClass::Restricted) })
+            }
+            fn kill_agent(&self, _: String) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct DummyGetResultTool {
+            def: ToolDefinition,
+        }
+        impl hive_tools::Tool for DummyGetResultTool {
+            fn definition(&self) -> &ToolDefinition {
+                &self.def
+            }
+            fn execute(
+                &self,
+                _: serde_json::Value,
+            ) -> hive_tools::BoxFuture<'_, Result<ToolResult, ToolError>> {
+                Box::pin(async { unreachable!("intercepted by loop") })
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        let def = ToolDefinition {
+            id: "core.get_agent_result".into(),
+            name: "Get Agent Result".into(),
+            description: "Get agent result".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            output_schema: None,
+            channel_class: ChannelClass::LocalOnly,
+            side_effects: false,
+            approval: ToolApproval::Auto,
+            annotations: hive_tools::ToolAnnotations {
+                title: "Get Agent Result".into(),
+                read_only_hint: Some(true),
+                destructive_hint: None,
+                idempotent_hint: None,
+                open_world_hint: None,
+            },
+        };
+        registry.register(Arc::new(DummyGetResultTool { def })).unwrap();
+
+        let effective_dc = Arc::new(AtomicU8::new(DataClass::Public.to_i64() as u8));
+        let context = LoopContext {
+            conversation: ConversationContext {
+                session_id: "s1".into(),
+                message_id: "m1".into(),
+                prompt: String::new(),
+                prompt_content_parts: vec![],
+                history: vec![],
+                conversation_journal: None,
+                initial_tool_iterations: 0,
+            },
+            routing: RoutingConfig {
+                required_capabilities: std::collections::BTreeSet::new(),
+                preferred_models: None,
+                loop_strategy: None,
+                routing_decision: None,
+            },
+            security: SecurityContext {
+                data_class: DataClass::Public,
+                permissions: Arc::new(parking_lot::Mutex::new(SessionPermissions::new())),
+                workspace_classification: None,
+                effective_data_class: Arc::clone(&effective_dc),
+                connector_service: None,
+                shadow_mode: false,
+            },
+            tools_ctx: ToolsContext {
+                tools: Arc::new(registry),
+                skill_catalog: None,
+                knowledge_query_handler: None,
+                tool_execution_mode: ToolExecutionMode::default(),
+            },
+            agent: AgentContext {
+                persona: None,
+                agent_orchestrator: Some(Arc::new(RestrictedChildOrchestrator)),
+                workspace_path: None,
+                personas: vec![],
+                current_agent_id: None,
+                parent_agent_id: None,
+                keep_alive: false,
+                session_messaged: Arc::new(AtomicBool::new(false)),
+            },
+            tool_limits: hive_contracts::ToolLimitsConfig::default(),
+            code_act_config: hive_contracts::CodeActConfig::default(),
+            session_registry: None,
+            preempt_signal: None,
+            cancellation_token: None,
+        };
+
+        let call = ToolCall {
+            tool_id: "core.get_agent_result".into(),
+            input: serde_json::json!({"agent_id": "child-1"}),
+        };
+        let result = execute_tool_call(&context, call, &[], None, None, None).await.unwrap();
+        assert_eq!(result.data_class, DataClass::Restricted);
+        assert_eq!(context.effective_data_class(), DataClass::Restricted);
     }
 }

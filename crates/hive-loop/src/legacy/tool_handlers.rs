@@ -299,6 +299,12 @@ pub(super) async fn handle_get_agent_result_tool(
             LoopError::ToolExecutionFailed { tool_id: call.tool_id.clone(), detail }
         })?;
 
+    // Propagate child agent's high-water data classification into the parent
+    // session before returning child output (verified by DataClassificationGate.tla).
+    let child_dc =
+        orchestrator.get_agent_data_class(agent_id.clone()).await.unwrap_or(DataClass::Internal);
+    context.escalate_data_class(child_dc);
+
     let mut output = serde_json::json!({
         "agent_id": agent_id,
         "status": status,
@@ -308,7 +314,7 @@ pub(super) async fn handle_get_agent_result_tool(
         None => output["result"] = serde_json::json!(null),
     }
 
-    Ok(ToolResult { output, data_class: DataClass::Internal })
+    Ok(ToolResult { output, data_class: child_dc })
 }
 
 pub(super) async fn handle_wait_for_agent_tool(
@@ -349,6 +355,12 @@ pub(super) async fn handle_wait_for_agent_tool(
         }
     };
 
+    // Propagate child agent's high-water data classification into the parent
+    // session before returning child output (verified by DataClassificationGate.tla).
+    let child_dc =
+        orchestrator.get_agent_data_class(agent_id.clone()).await.unwrap_or(DataClass::Internal);
+    context.escalate_data_class(child_dc);
+
     let mut output = serde_json::json!({
         "agent_id": agent_id,
         "status": status,
@@ -358,7 +370,7 @@ pub(super) async fn handle_wait_for_agent_tool(
         None => output["result"] = serde_json::json!(null),
     }
 
-    Ok(ToolResult { output, data_class: DataClass::Internal })
+    Ok(ToolResult { output, data_class: child_dc })
 }
 
 /// Poll an `AtomicBool` preempt signal at short intervals.

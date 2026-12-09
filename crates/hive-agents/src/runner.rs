@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -14,7 +14,7 @@ use hive_model::{Capability, CompletionMessage, ModelRouter};
 use hive_tools::ToolRegistry;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -123,6 +123,13 @@ pub struct AgentHandle {
     /// Token cancelled when the agent is killed, enabling cooperative
     /// cancellation of in-flight model and tool calls.
     pub cancellation_token: CancellationToken,
+    /// Shared monotonic high-water `DataClass` touched by this agent
+    /// (verified by DataClassificationGate.tla).
+    pub effective_data_class: Arc<AtomicU8>,
+    /// Synchronous completion watch channel updated by `AgentRunner` before
+    /// emitting broadcast telemetry so `wait_for_agent` never hangs on
+    /// broadcast channel lag (verified by AgentSupervision.tla).
+    pub completion_tx: Arc<watch::Sender<Option<(u64, AgentStatus, String)>>>,
 }
 
 /// Runs a single agent as a Tokio task, processing messages from its inbox.
@@ -153,6 +160,10 @@ pub struct AgentRunner {
     conversation_history: Vec<CompletionMessage>,
     /// Token cancelled externally to interrupt in-flight work.
     cancellation_token: CancellationToken,
+    /// Shared monotonic high-water `DataClass` touched by this agent.
+    effective_data_class: Arc<AtomicU8>,
+    /// Synchronous completion signal shared with `AgentHandle`.
+    completion_tx: Arc<watch::Sender<Option<(u64, AgentStatus, String)>>>,
 }
 
 impl AgentRunner {
@@ -161,6 +172,8 @@ impl AgentRunner {
         inbox_rx: mpsc::Receiver<AgentMessage>,
         event_tx: broadcast::Sender<SupervisorEvent>,
     ) -> Self {
+        let initial_dc = Arc::new(AtomicU8::new(spec.data_class.to_i64() as u8));
+        let (completion_tx, _) = watch::channel(None);
         Self {
             spec,
             inbox_rx,
@@ -180,6 +193,8 @@ impl AgentRunner {
             code_session_registry: None,
             conversation_history: Vec::new(),
             cancellation_token: CancellationToken::new(),
+            effective_data_class: initial_dc,
+            completion_tx: Arc::new(completion_tx),
         }
     }
 
@@ -227,6 +242,8 @@ impl AgentRunner {
         workspace_path: PathBuf,
         skill_catalog: Option<Arc<hive_skills::SkillCatalog>>,
     ) -> Self {
+        let initial_dc = Arc::new(AtomicU8::new(spec.data_class.to_i64() as u8));
+        let (completion_tx, _) = watch::channel(None);
         Self {
             spec,
             inbox_rx,
@@ -246,6 +263,8 @@ impl AgentRunner {
             code_session_registry: None,
             conversation_history: Vec::new(),
             cancellation_token: CancellationToken::new(),
+            effective_data_class: initial_dc,
+            completion_tx: Arc::new(completion_tx),
         }
     }
 
@@ -253,6 +272,26 @@ impl AgentRunner {
     /// after construction so the token is shared with the `AgentHandle`.
     pub fn set_cancellation_token(&mut self, token: CancellationToken) {
         self.cancellation_token = token;
+    }
+
+    /// Share the supervisor's `effective_data_class` atomic with this runner.
+    pub fn set_effective_data_class(&mut self, effective_data_class: Arc<AtomicU8>) {
+        self.effective_data_class = effective_data_class;
+    }
+
+    /// Share the supervisor's completion watch sender with this runner.
+    pub fn set_completion_tx(
+        &mut self,
+        completion_tx: Arc<watch::Sender<Option<(u64, AgentStatus, String)>>>,
+    ) {
+        self.completion_tx = completion_tx;
+    }
+
+    fn notify_completion(&self, status: AgentStatus, result: &str) {
+        self.completion_tx.send_modify(|slot| {
+            let next_seq = slot.as_ref().map_or(1, |(seq, _, _)| seq + 1);
+            *slot = Some((next_seq, status, result.to_string()));
+        });
     }
 
     pub async fn run(mut self) {
@@ -275,6 +314,7 @@ impl AgentRunner {
                     Err(_) => {
                         // Idle timeout elapsed
                         debug!(agent = %agent_id, timeout_secs = ?self.spec.idle_timeout_secs, "idle timeout elapsed, terminating");
+                        self.notify_completion(AgentStatus::Done, "Idle timeout");
                         self.emit(SupervisorEvent::AgentStatusChanged {
                             agent_id: agent_id.clone(),
                             status: AgentStatus::Done,
@@ -296,6 +336,7 @@ impl AgentRunner {
             match msg {
                 AgentMessage::Control(ControlSignal::Kill) => {
                     debug!(agent = %agent_id, "received kill signal");
+                    self.notify_completion(AgentStatus::Done, "Killed");
                     self.emit(SupervisorEvent::AgentStatusChanged {
                         agent_id: agent_id.clone(),
                         status: AgentStatus::Done,
@@ -349,6 +390,12 @@ impl AgentRunner {
                                     }
                                 }
                             }
+                            let completion_status = if self.spec.keep_alive {
+                                AgentStatus::Waiting
+                            } else {
+                                AgentStatus::Done
+                            };
+                            self.notify_completion(completion_status.clone(), &result);
                             self.emit(SupervisorEvent::AgentCompleted {
                                 agent_id: agent_id.clone(),
                                 result,
@@ -368,10 +415,7 @@ impl AgentRunner {
                         }
                         Err(error) if error.cancelled => {
                             debug!(agent = %agent_id, "task cancelled");
-                            // Don't emit Failed — the Kill handler above (or
-                            // the next inbox read) will emit Done/Completed.
-                            // Just break out so the runner can process the Kill
-                            // signal from the inbox.
+                            self.notify_completion(AgentStatus::Done, "Killed");
                             self.emit(SupervisorEvent::AgentStatusChanged {
                                 agent_id: agent_id.clone(),
                                 status: AgentStatus::Done,
@@ -384,6 +428,7 @@ impl AgentRunner {
                         }
                         Err(error) => {
                             messages_processed += 1;
+                            self.notify_completion(AgentStatus::Error, &error.message);
                             self.emit(SupervisorEvent::AgentOutput {
                                 agent_id: agent_id.clone(),
                                 event: ReasoningEvent::Failed {
@@ -504,6 +549,7 @@ impl AgentRunner {
         }
 
         debug!(agent = %agent_id, messages_processed, "inbox closed");
+        self.notify_completion(AgentStatus::Done, "Inbox closed");
         self.emit(SupervisorEvent::AgentStatusChanged {
             agent_id: agent_id.clone(),
             status: AgentStatus::Done,
@@ -720,13 +766,16 @@ impl AgentRunner {
                 routing_decision: None,
             },
             security: SecurityContext {
-                data_class: self.spec.data_class,
+                data_class: hive_classification::DataClass::from_i64(
+                    self.effective_data_class.load(AtomicOrdering::Acquire) as i64,
+                )
+                .unwrap_or(self.spec.data_class),
                 permissions: self
                     .permissions
                     .clone()
                     .unwrap_or_else(|| Arc::new(Mutex::new(SessionPermissions::default()))),
                 workspace_classification: None,
-                effective_data_class: Arc::new(AtomicU8::new(self.spec.data_class.to_i64() as u8)),
+                effective_data_class: Arc::clone(&self.effective_data_class),
                 connector_service: None,
                 shadow_mode: self.spec.shadow_mode,
             },

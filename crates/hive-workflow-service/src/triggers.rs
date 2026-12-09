@@ -4,7 +4,7 @@
 use chrono::Utc;
 use cron::Schedule;
 use hive_core::{EventBus, EventLog};
-use hive_workflow::store::WorkflowPersistence;
+use hive_workflow::store::{LaunchIdempotency, WorkflowPersistence};
 use hive_workflow::types::{
     InstanceFilter, StepStatus, StepType, TaskDef, TriggerType, WorkflowDefinition, WorkflowStatus,
 };
@@ -23,6 +23,13 @@ use super::WorkflowService;
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoLaunchOutcome {
+    Launched,
+    Deduplicated,
+    Failed,
+}
 
 /// An active trigger registration, linking a workflow definition to an event
 /// source that can auto-launch instances.
@@ -276,14 +283,18 @@ impl TriggerManager {
             return; // already running
         }
 
+        // Subscribe to the live EventBus BEFORE replaying EventLog so events
+        // published during replay are buffered instead of lost in the startup
+        // window. Atomic trigger deduplication suppresses any overlap between
+        // replayed and live-queued events (verified by TriggerDeduplication.tla).
+        let mut event_rx = self.event_bus.subscribe_queued_bounded("", 10_000);
+
         // Replay events that were persisted to EventLog but may have been
         // missed during the restart window (between shutdown and now).
         self.replay_missed_events().await;
 
-        // Spawn event listener task with a bounded queue to prevent unbounded
-        // memory growth if event evaluation falls behind.
+        // Spawn event listener task consuming the pre-subscribed bounded queue.
         let this = Arc::clone(self);
-        let mut event_rx = self.event_bus.subscribe_queued_bounded("", 10_000);
         let event_handle = tokio::spawn(
             async move {
                 tracing::info!("trigger manager event listener started");
@@ -573,25 +584,20 @@ impl TriggerManager {
             });
         }
 
-        // --- Cross-bucket dedup + pre-launch idempotency barrier ---
+        // --- Cross-bucket dedup + transactional idempotency barrier ---
         //
         // The `to_launch` vector may contain entries from different trigger
         // types (EventPattern, IncomingMessage, etc.) that matched the same
-        // event. Deduplicate by (definition_name, external_id) so each
-        // workflow definition launches at most once per message.
-        //
-        // We also check persistent trigger dedup for ALL trigger types here
-        // (previously only IncomingMessage had this check). This prevents
-        // duplicate launches across daemon restarts and event replays.
-        //
-        // Safety: evaluate_event is called sequentially from a single task
-        // (the event listener loop), so no concurrent-access race exists
-        // between is_trigger_seen / mark_trigger_seen.
+        // event. Deduplicate by (definition_name, external_id) in memory and
+        // pass a `LaunchIdempotency::TriggerDedup` barrier into
+        // `auto_launch_idempotent` so the `trigger_dedup_v2` insert and
+        // `workflow_instances` insert commit atomically in a single SQLite
+        // transaction (eliminating crash-between-dedup-and-launch drops).
         let mut launch_dedup: HashSet<(String, String)> = HashSet::new();
         for (_definition_id, name, version, inputs, mark_info) in to_launch {
-            // Cross-bucket dedup: skip if we've already queued a launch for
-            // this (definition_name, external_id) pair in this evaluation.
-            if let Some(ext_id) = inputs.get("external_id").and_then(|v| v.as_str()) {
+            let idempotency = if let Some(ext_id) =
+                inputs.get("external_id").and_then(|v| v.as_str())
+            {
                 if !launch_dedup.insert((name.clone(), ext_id.to_string())) {
                     info!(
                         definition = %name,
@@ -600,56 +606,37 @@ impl TriggerManager {
                     );
                     continue;
                 }
+                Some(LaunchIdempotency::TriggerDedup {
+                    definition_name: name.clone(),
+                    external_id: ext_id.to_string(),
+                })
+            } else {
+                None
+            };
 
-                // Persistent pre-launch dedup: applies to ALL trigger types
-                // (EventPattern, IncomingMessage, etc.), not just IncomingMessage.
-                match self.store.is_trigger_seen(&name, ext_id) {
-                    Ok(true) => {
-                        info!(
-                            definition = %name,
-                            external_id = ext_id,
-                            "skipping duplicate launch (persistent dedup, pre-launch check)"
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "pre-launch trigger dedup check failed, proceeding");
-                    }
-                    _ => {}
-                }
-
-                // Record dedup BEFORE launch so that crashes between launch
-                // and completion don't leave a gap that event replay can
-                // exploit. If the launch fails, we remove the entry so the
-                // trigger is not permanently suppressed.
-                if let Err(e) = self.store.mark_trigger_seen(&name, ext_id) {
-                    warn!(error = %e, "failed to pre-record trigger dedup");
-                }
-            }
-
-            let launched = self.auto_launch(&name, Some(&version), inputs.clone()).await;
-
-            if launched {
-                if let Some((channel_id, external_id)) = mark_info {
-                    let connector_svc = self.connector_service.lock().await.clone();
-                    if let Some(ref connector_svc) = connector_svc {
-                        if let Err(e) =
-                            connector_svc.mark_message_seen(&channel_id, &external_id).await
-                        {
-                            warn!(error = %e, channel_id, external_id, "failed to mark message as read");
+            match self
+                .auto_launch_idempotent(&name, Some(&version), inputs.clone(), idempotency.as_ref())
+                .await
+            {
+                AutoLaunchOutcome::Launched => {
+                    if let Some((channel_id, external_id)) = mark_info {
+                        let connector_svc = self.connector_service.lock().await.clone();
+                        if let Some(ref connector_svc) = connector_svc {
+                            if let Err(e) =
+                                connector_svc.mark_message_seen(&channel_id, &external_id).await
+                            {
+                                warn!(error = %e, channel_id, external_id, "failed to mark message as read");
+                            }
                         }
                     }
                 }
-            } else {
-                // Launch failed — remove the trigger dedup entry so the
-                // workflow is not permanently suppressed. Note: connector-level
-                // poll dedup (`try_mark_poll_published`) still blocks re-publish
-                // from future polls, but event replay at startup will retry.
-                if let Some(ext_id) = inputs.get("external_id").and_then(|v| v.as_str()) {
-                    if let Err(e) = self.store.remove_trigger_seen(&name, ext_id) {
-                        warn!(error = %e, "failed to remove trigger dedup after failed launch");
-                    }
+                AutoLaunchOutcome::Deduplicated => {
+                    info!(
+                        definition = %name,
+                        "skipping duplicate launch (atomic transactional dedup)"
+                    );
                 }
+                AutoLaunchOutcome::Failed => {}
             }
         }
 
@@ -732,41 +719,39 @@ impl TriggerManager {
 
         let mut results = Vec::new();
         for plan in plans {
-            let mut last_successful_due = None;
             let mut failed_due = None;
 
             for due_at in &plan.due_runs {
-                let launched = self
-                    .auto_launch(
+                // Commit workflow instance creation AND cron_state_v2 cursor
+                // update atomically in the same SQLite transaction so crashes
+                // between launch and cursor save cannot double-launch a tick.
+                let idempotency = LaunchIdempotency::CronCursor {
+                    definition_id: plan.definition_id.clone(),
+                    definition_version: plan.definition_version.clone(),
+                    cron_expression: plan.cron.clone(),
+                    scheduled_for_ms: *due_at,
+                };
+                match self
+                    .auto_launch_idempotent(
                         &plan.definition_name,
                         Some(&plan.definition_version),
                         json!({"trigger": "cron", "scheduled_for_ms": due_at}),
+                        Some(&idempotency),
                     )
-                    .await;
-
-                if launched {
-                    last_successful_due = Some(*due_at);
-                } else {
-                    failed_due = Some(*due_at);
-                    warn!(
-                        definition = %plan.definition_name,
-                        version = %plan.definition_version,
-                        cron = %plan.cron,
-                        scheduled_for_ms = *due_at,
-                        "cron launch failed; keeping schedule pinned to failed occurrence for retry"
-                    );
-                    break;
-                }
-            }
-
-            if let Some(last_run_ms) = last_successful_due {
-                if let Err(e) = self.store.set_cron_last_run(
-                    &plan.definition_id,
-                    &plan.definition_version,
-                    &plan.cron,
-                    last_run_ms,
-                ) {
-                    warn!(error = %e, "failed to persist cron last_run_ms");
+                    .await
+                {
+                    AutoLaunchOutcome::Launched | AutoLaunchOutcome::Deduplicated => {}
+                    AutoLaunchOutcome::Failed => {
+                        failed_due = Some(*due_at);
+                        warn!(
+                            definition = %plan.definition_name,
+                            version = %plan.definition_version,
+                            cron = %plan.cron,
+                            scheduled_for_ms = *due_at,
+                            "cron launch failed; keeping schedule pinned to failed occurrence for retry"
+                        );
+                        break;
+                    }
                 }
             }
 
@@ -874,9 +859,15 @@ impl TriggerManager {
         }
     }
 
-    /// Launch a workflow instance from a trigger with retry on transient failures.
-    /// Returns `true` if the launch eventually succeeded.
-    async fn auto_launch(&self, name: &str, version: Option<&str>, inputs: Value) -> bool {
+    /// Launch a workflow instance from a trigger with retry on transient failures,
+    /// using an optional transactional idempotency barrier.
+    async fn auto_launch_idempotent(
+        &self,
+        name: &str,
+        version: Option<&str>,
+        inputs: Value,
+        idempotency: Option<&LaunchIdempotency>,
+    ) -> AutoLaunchOutcome {
         const MAX_ATTEMPTS: u32 = 3;
         const BASE_DELAY_MS: u64 = 1000;
 
@@ -889,16 +880,16 @@ impl TriggerManager {
             let svc_guard = self.workflow_service.lock().await;
             let Some(weak) = svc_guard.as_ref() else {
                 warn!("TriggerManager: cannot launch workflow — service not set");
-                return false;
+                return AutoLaunchOutcome::Failed;
             };
             let Some(svc) = weak.upgrade() else {
                 warn!("TriggerManager: WorkflowService dropped");
-                return false;
+                return AutoLaunchOutcome::Failed;
             };
             drop(svc_guard);
 
             match svc
-                .launch(
+                .launch_idempotent(
                     name,
                     version,
                     inputs.clone(),
@@ -908,10 +899,41 @@ impl TriggerManager {
                     None,
                     None,
                     ExecutionMode::Normal,
+                    idempotency,
                 )
                 .await
             {
-                Ok(id) => {
+                Ok(Some(id)) => {
+                    // In production TriggerManager and WorkflowService share the
+                    // same store Arc so `launch_idempotent` already committed the
+                    // idempotency record atomically. Mirror only when wired with
+                    // separate stores (e.g. isolated unit tests).
+                    if !Arc::ptr_eq(&self.store, svc.store()) {
+                        if let Some(barrier) = idempotency {
+                            match barrier {
+                                LaunchIdempotency::TriggerDedup {
+                                    definition_name,
+                                    external_id,
+                                } => {
+                                    let _ =
+                                        self.store.mark_trigger_seen(definition_name, external_id);
+                                }
+                                LaunchIdempotency::CronCursor {
+                                    definition_id,
+                                    definition_version,
+                                    cron_expression,
+                                    scheduled_for_ms,
+                                } => {
+                                    let _ = self.store.set_cron_last_run(
+                                        definition_id,
+                                        definition_version,
+                                        cron_expression,
+                                        *scheduled_for_ms,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     info!("Trigger auto-launched workflow {} → instance {}", name, id);
                     let _ = self.event_bus.publish(
                         "workflow.trigger.fired",
@@ -921,7 +943,10 @@ impl TriggerManager {
                             "instance_id": id,
                         }),
                     );
-                    return true;
+                    return AutoLaunchOutcome::Launched;
+                }
+                Ok(None) => {
+                    return AutoLaunchOutcome::Deduplicated;
                 }
                 Err(e) => {
                     if attempt + 1 < MAX_ATTEMPTS {
@@ -941,7 +966,7 @@ impl TriggerManager {
                 }
             }
         }
-        false
+        AutoLaunchOutcome::Failed
     }
 
     /// Resolve an event gate by forwarding the event data to the workflow engine.
@@ -2363,5 +2388,103 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.total, 1, "only the VIP email should trigger the workflow");
+    }
+
+    #[tokio::test]
+    async fn test_atomic_trigger_dedup_leaves_no_orphan_on_failed_launch() {
+        let bus = EventBus::new(128);
+        let svc = Arc::new(super::WorkflowService::in_memory().unwrap());
+        let shared_store = Arc::clone(svc.store());
+        let tm = TriggerManager::new(bus.clone(), Arc::clone(&shared_store));
+        tm.set_workflow_service(Arc::clone(&svc)).await;
+
+        // Register a trigger for a workflow that does NOT exist in the store
+        // so launch fails — verify no orphan dedup row is left behind.
+        let def = trigger_definition(
+            "def-missing",
+            "user/missing-wf",
+            "1.0",
+            TriggerType::IncomingMessage {
+                channel_id: "ch1".to_string(),
+                listen_channel_id: None,
+                filter: None,
+                from_filter: None,
+                subject_filter: None,
+                body_filter: None,
+                mark_as_read: false,
+                ignore_replies: false,
+            },
+        );
+        tm.register_definition(&def).await;
+
+        let payload = incoming_email_payload("ch1", "ext-orphan-check");
+        tm.evaluate_event("comm.message.received.ch1", &payload).await;
+
+        assert!(
+            !shared_store.is_trigger_seen("user/missing-wf", "ext-orphan-check").unwrap(),
+            "failed launch must not leave an orphan dedup entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_atomic_cron_idempotency_prevents_duplicate_launch_for_same_tick() {
+        let svc = Arc::new(super::WorkflowService::in_memory().unwrap());
+        let def = trigger_definition(
+            "def-cron-idem",
+            "user/cron-idem-wf",
+            "1.0",
+            TriggerType::Schedule { cron: "0 * * * * *".to_string() },
+        );
+        let yaml = serde_yaml::to_string(&def).unwrap();
+        svc.save_definition(&yaml).await.unwrap();
+
+        let barrier = LaunchIdempotency::CronCursor {
+            definition_id: "def-cron-idem".to_string(),
+            definition_version: "1.0".to_string(),
+            cron_expression: "0 * * * * *".to_string(),
+            scheduled_for_ms: 1_700_000_000_000,
+        };
+
+        let first = svc
+            .launch_idempotent(
+                "user/cron-idem-wf",
+                Some("1.0"),
+                json!({}),
+                "trigger-manager",
+                None,
+                None,
+                None,
+                None,
+                ExecutionMode::Normal,
+                Some(&barrier),
+            )
+            .await
+            .unwrap();
+        assert!(first.is_some(), "first launch for cron occurrence should succeed");
+
+        // Simulating a restart re-firing the same due occurrence must be suppressed atomically.
+        let second = svc
+            .launch_idempotent(
+                "user/cron-idem-wf",
+                Some("1.0"),
+                json!({}),
+                "trigger-manager",
+                None,
+                None,
+                None,
+                None,
+                ExecutionMode::Normal,
+                Some(&barrier),
+            )
+            .await
+            .unwrap();
+        assert!(second.is_none(), "duplicate launch for same cron occurrence must be suppressed");
+
+        assert_eq!(
+            svc.store()
+                .get_cron_last_run("def-cron-idem", "1.0", "0 * * * * *")
+                .unwrap(),
+            Some(1_700_000_000_000)
+        );
     }
 }

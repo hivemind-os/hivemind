@@ -531,6 +531,23 @@ impl AgentOrchestrator for SessionAgentOrchestrator {
         })
     }
 
+    fn get_agent_data_class(
+        &self,
+        agent_id: String,
+    ) -> BoxFuture<'_, Result<hive_classification::DataClass, String>> {
+        let chat = self.chat.clone();
+        let session_id = self.session_id.clone();
+        Box::pin(async move {
+            let supervisor = chat
+                .get_or_create_supervisor(&session_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            supervisor
+                .get_agent_data_class(&agent_id)
+                .ok_or_else(|| format!("agent '{agent_id}' not found"))
+        })
+    }
+
     fn feedback_agent(
         &self,
         agent_id: String,

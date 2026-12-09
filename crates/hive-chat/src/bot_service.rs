@@ -1374,6 +1374,20 @@ impl AgentOrchestrator for BotOrchestrator {
         })
     }
 
+    fn get_agent_data_class(
+        &self,
+        agent_id: String,
+    ) -> BoxFuture<'_, Result<hive_classification::DataClass, String>> {
+        let bot_svc = self.bot_service.clone();
+        Box::pin(async move {
+            let supervisor =
+                bot_svc.get_or_create_bot_supervisor().await.map_err(|error| error.to_string())?;
+            supervisor
+                .get_agent_data_class(&agent_id)
+                .ok_or_else(|| format!("agent '{agent_id}' not found"))
+        })
+    }
+
     fn kill_agent(&self, agent_id: String) -> BoxFuture<'_, Result<(), String>> {
         let bot_svc = self.bot_service.clone();
         Box::pin(async move {

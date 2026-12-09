@@ -890,6 +890,43 @@ impl WorkflowService {
         workspace_path: Option<&str>,
         execution_mode: ExecutionMode,
     ) -> Result<i64, WorkflowError> {
+        let Some(id) = self
+            .launch_idempotent(
+                name,
+                version,
+                inputs,
+                parent_session_id,
+                parent_agent_id,
+                permission_overrides,
+                trigger_step_id,
+                workspace_path,
+                execution_mode,
+                None,
+            )
+            .await?
+        else {
+            unreachable!("unconditional launch cannot be deduplicated");
+        };
+        Ok(id)
+    }
+
+    /// Launch a workflow instance atomically with an optional
+    /// [`hive_workflow::LaunchIdempotency`] barrier. Returns `Ok(Some(id))` if
+    /// launched, or `Ok(None)` if suppressed as a duplicate.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn launch_idempotent(
+        &self,
+        name: &str,
+        version: Option<&str>,
+        inputs: Value,
+        parent_session_id: &str,
+        parent_agent_id: Option<&str>,
+        permission_overrides: Option<Vec<PermissionEntry>>,
+        trigger_step_id: Option<&str>,
+        workspace_path: Option<&str>,
+        execution_mode: ExecutionMode,
+        idempotency: Option<&hive_workflow::LaunchIdempotency>,
+    ) -> Result<Option<i64>, WorkflowError> {
         let svc_span = tracing::info_span!("service", service = "workflows");
         let (def, _yaml) = if let Some(v) = version {
             self.get_definition(name, v).await?
@@ -928,9 +965,9 @@ impl WorkflowService {
             }
         };
 
-        let id = self
+        let Some(id) = self
             .engine
-            .launch_background(
+            .launch_background_idempotent(
                 def.clone(),
                 inputs,
                 parent_session_id.to_string(),
@@ -939,8 +976,12 @@ impl WorkflowService {
                 trigger_step_id.map(String::from),
                 effective_workspace,
                 execution_mode,
+                idempotency,
             )
-            .await?;
+            .await?
+        else {
+            return Ok(None);
+        };
 
         // Register in entity ownership graph
         let parent_ref = parent_agent_id.map(hive_core::agent_ref).or_else(|| {
@@ -957,7 +998,7 @@ impl WorkflowService {
             &def.name,
         );
 
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// Pause a running workflow instance.
