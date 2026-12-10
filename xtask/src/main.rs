@@ -424,8 +424,6 @@ fn build_daemon_inner(args: &[String]) -> PathBuf {
 fn run_daemon(args: &[String]) {
     let binary = build_daemon_inner(args);
 
-    let _gpu = args.iter().any(|a| a == "--gpu");
-
     println!("==> Running hive-daemon...");
     let mut cmd = std::process::Command::new(&binary);
 
@@ -433,7 +431,7 @@ fn run_daemon(args: &[String]) {
     // CUDA 12+ installs DLLs under bin\x64 which isn't always on the
     // system PATH by default.
     #[cfg(target_os = "windows")]
-    if gpu {
+    if args.iter().any(|a| a == "--gpu") {
         if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
             let x64_bin = Path::new(&cuda_path).join("bin").join("x64");
             if x64_bin.exists() {
