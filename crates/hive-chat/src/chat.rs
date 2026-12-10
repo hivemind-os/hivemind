@@ -531,6 +531,23 @@ impl AgentOrchestrator for SessionAgentOrchestrator {
         })
     }
 
+    fn get_agent_data_class(
+        &self,
+        agent_id: String,
+    ) -> BoxFuture<'_, Result<hive_classification::DataClass, String>> {
+        let chat = self.chat.clone();
+        let session_id = self.session_id.clone();
+        Box::pin(async move {
+            let supervisor = chat
+                .get_or_create_supervisor(&session_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            supervisor
+                .get_agent_data_class(&agent_id)
+                .ok_or_else(|| format!("agent '{agent_id}' not found"))
+        })
+    }
+
     fn feedback_agent(
         &self,
         agent_id: String,
@@ -2551,6 +2568,48 @@ impl ChatService {
         Ok(())
     }
 
+    /// Order persisted agents so parents precede their children during restore.
+    /// Agents whose parent is not in `agents` (or whose ancestry forms a cycle)
+    /// are emitted as roots after ordering is resolved.
+    fn order_agents_parents_first(agents: Vec<PersistedAgentState>) -> Vec<PersistedAgentState> {
+        let mut remaining: Vec<PersistedAgentState> = agents;
+        let mut ordered = Vec::with_capacity(remaining.len());
+        let mut placed: HashSet<String> = HashSet::new();
+
+        loop {
+            let remaining_ids: HashSet<String> =
+                remaining.iter().map(|a| a.agent_id.clone()).collect();
+            let mut next_remaining = Vec::with_capacity(remaining.len());
+            let mut progressed = false;
+
+            for agent in remaining {
+                let parent_ready = match agent.parent_id.as_deref() {
+                    None => true,
+                    Some(pid) => placed.contains(pid) || !remaining_ids.contains(pid),
+                };
+                if parent_ready {
+                    placed.insert(agent.agent_id.clone());
+                    ordered.push(agent);
+                    progressed = true;
+                } else {
+                    next_remaining.push(agent);
+                }
+            }
+
+            if next_remaining.is_empty() {
+                break;
+            }
+            if !progressed {
+                // Defensive cycle break: append remaining agents so none are dropped.
+                ordered.extend(next_remaining);
+                break;
+            }
+            remaining = next_remaining;
+        }
+
+        ordered
+    }
+
     /// Re-spawn agents that were persisted at shutdown.
     /// Creates a supervisor for the session and spawns each agent,
     /// sending the original task so it can re-execute.
@@ -2560,15 +2619,17 @@ impl ChatService {
         agents: Vec<PersistedAgentState>,
     ) -> Result<(), ChatServiceError> {
         // Only restore agents that were actively running or idle (not done/error).
-        let restorable: Vec<_> = agents
-            .into_iter()
-            .filter(|a| {
-                matches!(
-                    a.status.as_str(),
-                    "running" | "active" | "waiting" | "idle" | "spawning" | "blocked"
-                )
-            })
-            .collect();
+        let restorable: Vec<_> = Self::order_agents_parents_first(
+            agents
+                .into_iter()
+                .filter(|a| {
+                    matches!(
+                        a.status.as_str(),
+                        "running" | "active" | "waiting" | "idle" | "spawning" | "blocked"
+                    )
+                })
+                .collect(),
+        );
         if restorable.is_empty() {
             return Ok(());
         }
@@ -2577,10 +2638,26 @@ impl ChatService {
 
         // Create the supervisor for this session.
         let supervisor = self.get_or_create_supervisor(session_id).await?;
+        let mut restored_ids: HashSet<String> = HashSet::new();
 
-        for agent_state in restorable {
+        for mut agent_state in restorable {
             let agent_id = agent_state.agent_id.clone();
             let is_workflow_managed = agent_state.spec.workflow_managed;
+
+            // If the persisted parent was not restored (e.g., it already finished
+            // before shutdown or failed to restore), detach the surviving child
+            // to root level while preserving the runtime orphan check.
+            if let Some(ref pid) = agent_state.parent_id {
+                if !restored_ids.contains(pid) && supervisor.get_agent_status(pid).is_none() {
+                    tracing::info!(
+                        agent_id,
+                        missing_parent_id = %pid,
+                        "persisted parent agent was not restored; promoting child to root"
+                    );
+                    agent_state.parent_id = None;
+                }
+            }
+
             match supervisor
                 .spawn_agent(
                     agent_state.spec,
@@ -2592,6 +2669,7 @@ impl ChatService {
                 .await
             {
                 Ok(_) => {
+                    restored_ids.insert(agent_id.clone());
                     // If we have a persisted journal, inject it into the agent
                     // so the loop can resume from where it left off.
                     if let Some(journal) = agent_state.journal {
@@ -4278,6 +4356,11 @@ impl ChatService {
             if let Some(ref registry) = **self.code_session_registry.load() {
                 supervisor.set_code_session_registry(Arc::clone(registry));
             }
+            let indexing_for_wc = self.indexing_service.clone();
+            let wc_session_id = session_id.to_string();
+            supervisor.set_workspace_classification_provider(Arc::new(move || {
+                indexing_for_wc.get_workspace_classification(&wc_session_id)
+            }));
             let supervisor = Arc::new(supervisor);
             let stream_tx = session.stream_tx.clone();
             let session_logger = session.logger.clone();
@@ -12338,6 +12421,77 @@ mod tests {
         let service = test_chat_service(graph_path);
         let result = service.restore_sessions().await;
         assert!(result.is_ok(), "restore should not fail on corrupt agent data");
+    }
+
+    #[tokio::test]
+    async fn restore_session_agents_orders_parents_first_and_detaches_unrestored_parents() {
+        let tempdir = tempdir().expect("tempdir");
+        let service = test_chat_service(tempdir.path().join("graph.db"));
+        let session = service
+            .create_session(SessionModality::Linear, Some("Restore order test".into()), None)
+            .await
+            .expect("create session");
+
+        let make_persisted = |id: &str, parent_id: Option<&str>, status: &str| {
+            PersistedAgentState {
+                agent_id: id.to_string(),
+                spec: AgentSpec {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    friendly_name: id.to_string(),
+                    description: "test".to_string(),
+                    role: AgentRole::Coder,
+                    model: None,
+                    preferred_models: None,
+                    loop_strategy: None,
+                    tool_execution_mode: None,
+                    system_prompt: "test".to_string(),
+                    allowed_tools: vec![],
+                    avatar: None,
+                    color: None,
+                    data_class: DataClass::Public,
+                    keep_alive: true,
+                    idle_timeout_secs: None,
+                    tool_limits: None,
+                    persona_id: None,
+                    workflow_managed: true,
+                    shadow_mode: false,
+                },
+                status: status.to_string(),
+                parent_id: parent_id.map(String::from),
+                original_task: None,
+                session_id: Some(session.id.clone()),
+                journal: None,
+                active_model: None,
+                pending_interactions: vec![],
+            }
+        };
+
+        // Deliver child BEFORE parent (matching newest-first list_outbound_nodes order),
+        // plus a surviving child whose parent was already "done" (not restorable).
+        let persisted = vec![
+            make_persisted("child-1", Some("parent-1"), "active"),
+            make_persisted("parent-1", None, "active"),
+            make_persisted("orphan-survivor", Some("done-parent"), "active"),
+            make_persisted("done-parent", None, "done"),
+        ];
+
+        service
+            .restore_session_agents(&session.id, persisted)
+            .await
+            .expect("restore_session_agents should succeed");
+
+        let supervisor = service.get_or_create_supervisor(&session.id).await.unwrap();
+        assert_eq!(supervisor.agent_count(), 3, "parent, child, and surviving orphan should restore");
+        assert_eq!(supervisor.get_agent_parent_id("parent-1"), Some(None));
+        assert_eq!(supervisor.get_agent_parent_id("child-1"), Some(Some("parent-1".to_string())));
+        assert_eq!(
+            supervisor.get_agent_parent_id("orphan-survivor"),
+            Some(None),
+            "surviving child of unrestored parent should be promoted to root"
+        );
+
+        supervisor.kill_all().await.expect("cleanup");
     }
 
     #[tokio::test]

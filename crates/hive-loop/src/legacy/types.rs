@@ -262,6 +262,16 @@ pub trait AgentOrchestrator: Send + Sync {
         agent_id: String,
     ) -> BoxFuture<'_, Result<(String, Option<String>), String>>;
 
+    /// Return the high-water `DataClass` touched by an agent during execution
+    /// so parent sessions can escalate their `effective_data_class` before
+    /// ingesting the child's output (verified by DataClassificationGate.tla).
+    fn get_agent_data_class(
+        &self,
+        _agent_id: String,
+    ) -> BoxFuture<'_, Result<hive_classification::DataClass, String>> {
+        Box::pin(async { Ok(hive_classification::DataClass::Public) })
+    }
+
     fn kill_agent(&self, agent_id: String) -> BoxFuture<'_, Result<(), String>>;
 
     /// Block until the given agent reaches a terminal state (done/error) or timeout.

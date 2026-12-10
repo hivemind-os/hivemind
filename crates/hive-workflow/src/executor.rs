@@ -4,7 +4,7 @@ use crate::expression::{
     resolve_template_for_prompt, ExpressionContext,
 };
 use crate::shadow_executor::{NullToolInfoProvider, ShadowStepExecutor, ToolInfoProvider};
-use crate::store::{sha256_hex, WorkflowPersistence};
+use crate::store::{sha256_hex, LaunchIdempotency, WorkflowPersistence};
 use crate::types::*;
 use crate::validation::validate_definition;
 use async_trait::async_trait;
@@ -358,6 +358,67 @@ impl WorkflowEngine {
         locks.entry(instance_id).or_insert_with(|| Arc::new(TokioMutex::new(()))).clone()
     }
 
+    /// Prune a per-instance lock entry only when no other task holds a
+    /// reference to it (verified atomically under the map write lock).
+    ///
+    /// Callers MUST drop their `MutexGuard` before invoking this method.
+    /// Removing an entry while another caller still holds a cloned `Arc` would
+    /// allow a third caller to allocate a distinct mutex for the same
+    /// `instance_id`, breaking mutual exclusion (verified by WorkflowLifecycle.tla).
+    async fn try_prune_instance_lock(&self, instance_id: i64, lock: &Arc<TokioMutex<()>>) {
+        let mut locks = self.instance_locks.write().await;
+        if let Some(current) = locks.get(&instance_id) {
+            if Arc::ptr_eq(current, lock) && Arc::strong_count(current) <= 2 {
+                locks.remove(&instance_id);
+            }
+        }
+    }
+
+    /// Execute a workflow instance under its per-instance lock, handling load
+    /// or execution failures and safely pruning the lock after releasing the
+    /// mutex guard.
+    async fn run_locked_instance(&self, inst_id: i64, context_label: &str) {
+        let lock = self.instance_lock(inst_id).await;
+        let guard = lock.lock().await;
+        let instance = match self.load_instance(inst_id).await {
+            Ok(i) => i,
+            Err(e) => {
+                warn!(instance_id = %inst_id, error = %e, "failed to load instance {context_label}");
+                drop(guard);
+                self.try_prune_instance_lock(inst_id, &lock).await;
+                return;
+            }
+        };
+        if let Err(e) = self.run_loop(instance).await {
+            warn!(instance_id = %inst_id, error = %e, "workflow execution failed {context_label}");
+            match self.store.get_instance(inst_id) {
+                Ok(Some(mut inst))
+                    if !matches!(
+                        inst.status,
+                        WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Killed
+                    ) =>
+                {
+                    inst.status = WorkflowStatus::Failed;
+                    inst.error = Some(format!("{e}"));
+                    inst.completed_at_ms = Some(now_ms());
+                    inst.updated_at_ms = now_ms();
+                    if let Err(persist_err) = self.store.update_instance(&inst) {
+                        warn!(instance_id = %inst_id, error = %persist_err, "failed to persist Failed status");
+                    }
+                    self.event_emitter
+                        .emit(WorkflowEvent::InstanceFailed {
+                            instance_id: inst_id,
+                            error: inst.error.clone().unwrap_or_default(),
+                        })
+                        .await;
+                }
+                _ => {}
+            }
+        }
+        drop(guard);
+        self.try_prune_instance_lock(inst_id, &lock).await;
+    }
+
     /// Create and start a new workflow instance.
     pub async fn launch(
         &self,
@@ -410,9 +471,12 @@ impl WorkflowEngine {
         let id = instance.id;
 
         let lock = self.instance_lock(id).await;
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
 
-        self.run_loop(instance).await?;
+        let res = self.run_loop(instance).await;
+        drop(guard);
+        self.try_prune_instance_lock(id, &lock).await;
+        res?;
 
         Ok(id)
     }
@@ -450,9 +514,12 @@ impl WorkflowEngine {
         let id = instance.id;
 
         let lock = self.instance_lock(id).await;
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
 
-        self.run_loop(instance).await?;
+        let res = self.run_loop(instance).await;
+        drop(guard);
+        self.try_prune_instance_lock(id, &lock).await;
+        res?;
 
         Ok(id)
     }
@@ -472,8 +539,8 @@ impl WorkflowEngine {
         workspace_path: Option<String>,
         execution_mode: ExecutionMode,
     ) -> Result<i64, WorkflowError> {
-        let instance = self
-            .setup_instance(
+        let Some(id) = self
+            .launch_background_idempotent(
                 definition,
                 inputs,
                 parent_session_id,
@@ -482,55 +549,62 @@ impl WorkflowEngine {
                 trigger_step_id,
                 workspace_path,
                 execution_mode,
+                None,
             )
-            .await?;
+            .await?
+        else {
+            unreachable!("unconditional launch cannot be deduplicated");
+        };
+        Ok(id)
+    }
+
+    /// Create and persist a workflow instance atomically alongside an optional
+    /// [`LaunchIdempotency`] barrier, then spawn background execution.
+    ///
+    /// Returns `Ok(Some(id))` if a new instance was created, or `Ok(None)` if
+    /// suppressed as a duplicate by the transactional idempotency check.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn launch_background_idempotent(
+        self: &Arc<Self>,
+        definition: WorkflowDefinition,
+        inputs: Value,
+        parent_session_id: String,
+        parent_agent_id: Option<String>,
+        permissions: Vec<PermissionEntry>,
+        trigger_step_id: Option<String>,
+        workspace_path: Option<String>,
+        execution_mode: ExecutionMode,
+        idempotency: Option<&LaunchIdempotency>,
+    ) -> Result<Option<i64>, WorkflowError> {
+        let Some(instance) = self
+            .setup_instance_with_idempotency(
+                definition,
+                inputs,
+                parent_session_id,
+                parent_agent_id,
+                permissions,
+                trigger_step_id,
+                workspace_path,
+                execution_mode,
+                idempotency,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
         let ret_id = instance.id;
 
         // Spawn execution in the background
         let engine = Arc::clone(self);
         let inst_id = ret_id;
-        tokio::spawn(async move {
-            let lock = engine.instance_lock(inst_id).await;
-            let _guard = lock.lock().await;
-            // Reload instance from store to pick up any changes made between
-            // lock release above and lock re-acquisition here (e.g. gate
-            // responses that arrived in the gap).
-            let instance = match engine.load_instance(inst_id).await {
-                Ok(i) => i,
-                Err(e) => {
-                    warn!(instance_id = %inst_id, error = %e, "failed to load instance for background execution");
-                    engine.instance_locks.write().await.remove(&inst_id);
-                    return;
-                }
-            };
-            if let Err(e) = engine.run_loop(instance).await {
-                warn!(instance_id = %inst_id, error = %e, "workflow execution failed");
-                // Transition the instance to Failed so it doesn't remain
-                // permanently stuck in Running.
-                match engine.store.get_instance(inst_id) {
-                    Ok(Some(mut inst)) if !matches!(
-                        inst.status,
-                        WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Killed
-                    ) => {
-                        inst.status = WorkflowStatus::Failed;
-                        inst.error = Some(format!("{e}"));
-                        inst.completed_at_ms = Some(now_ms());
-                        inst.updated_at_ms = now_ms();
-                        if let Err(persist_err) = engine.store.update_instance(&inst) {
-                            warn!(instance_id = %inst_id, error = %persist_err, "failed to persist Failed status after run_loop error");
-                        }
-                        engine.event_emitter.emit(WorkflowEvent::InstanceFailed {
-                            instance_id: inst_id,
-                            error: inst.error.clone().unwrap_or_default(),
-                        }).await;
-                    }
-                    _ => {}
-                }
-                engine.instance_locks.write().await.remove(&inst_id);
+        tokio::spawn(
+            async move {
+                engine.run_locked_instance(inst_id, "for background execution").await;
             }
-        }.instrument(tracing::info_span!("service", service = "workflows")));
+            .instrument(tracing::info_span!("service", service = "workflows")),
+        );
 
-        Ok(ret_id)
+        Ok(Some(ret_id))
     }
 
     /// Internal: create, persist, and set up triggers for a new workflow
@@ -547,6 +621,38 @@ impl WorkflowEngine {
         workspace_path: Option<String>,
         execution_mode: ExecutionMode,
     ) -> Result<WorkflowInstance, WorkflowError> {
+        let Some(instance) = self
+            .setup_instance_with_idempotency(
+                definition,
+                inputs,
+                parent_session_id,
+                parent_agent_id,
+                permissions,
+                trigger_step_id,
+                workspace_path,
+                execution_mode,
+                None,
+            )
+            .await?
+        else {
+            unreachable!("unconditional setup cannot be deduplicated");
+        };
+        Ok(instance)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn setup_instance_with_idempotency(
+        &self,
+        definition: WorkflowDefinition,
+        inputs: Value,
+        parent_session_id: String,
+        parent_agent_id: Option<String>,
+        permissions: Vec<PermissionEntry>,
+        trigger_step_id: Option<String>,
+        workspace_path: Option<String>,
+        execution_mode: ExecutionMode,
+        idempotency: Option<&LaunchIdempotency>,
+    ) -> Result<Option<WorkflowInstance>, WorkflowError> {
         validate_definition(&definition)?;
 
         if let Some(ref selected_trigger_id) = trigger_step_id {
@@ -629,25 +735,10 @@ impl WorkflowEngine {
             auto_respond_interactions: false,
         };
 
-        // Persist and get the auto-assigned ID
-        let assigned_id = self.store.create_instance(&instance)?;
-        instance.id = assigned_id;
-
-        self.event_emitter
-            .emit(WorkflowEvent::InstanceCreated {
-                instance_id: instance.id,
-                definition_name: instance.definition.name.clone(),
-                parent_session_id: parent_session_id.clone(),
-                mode: instance.definition.mode,
-                execution_mode: instance.execution_mode,
-            })
-            .await;
-
-        self.event_emitter.emit(WorkflowEvent::InstanceStarted { instance_id: instance.id }).await;
-
-        // Complete trigger steps.
-        // If trigger_step_id is provided, only complete that specific trigger step.
-        // Otherwise (backward compat), complete all trigger steps.
+        // Validate trigger inputs and initialize trigger step states BEFORE
+        // persisting the instance so that (a) validation errors never commit an
+        // orphan dedup/cron barrier, and (b) the atomic insert commits a fully
+        // recoverable instance with trigger outputs already populated.
         for step in &instance.definition.steps.clone() {
             if let StepType::Trigger { trigger } = &step.step_type {
                 let should_complete = match &trigger_step_id {
@@ -694,14 +785,30 @@ impl WorkflowEngine {
             }
         }
 
-        // Persist after trigger setup
-        instance.updated_at_ms = now_ms();
-        {
-            let store = &self.store;
-            store.update_instance(&instance)?;
-        }
+        // Persist the fully-initialized instance and get the auto-assigned ID
+        // (atomically with idempotency barrier when provided).
+        let assigned_id = match idempotency {
+            Some(barrier) => match self.store.create_instance_idempotent(&instance, barrier)? {
+                Some(id) => id,
+                None => return Ok(None),
+            },
+            None => self.store.create_instance(&instance)?,
+        };
+        instance.id = assigned_id;
 
-        Ok(instance)
+        self.event_emitter
+            .emit(WorkflowEvent::InstanceCreated {
+                instance_id: instance.id,
+                definition_name: instance.definition.name.clone(),
+                parent_session_id: parent_session_id.clone(),
+                mode: instance.definition.mode,
+                execution_mode: instance.execution_mode,
+            })
+            .await;
+
+        self.event_emitter.emit(WorkflowEvent::InstanceStarted { instance_id: instance.id }).await;
+
+        Ok(Some(instance))
     }
 
     /// Resume a paused or waiting workflow.
@@ -730,41 +837,12 @@ impl WorkflowEngine {
         let engine = self.clone_engine();
         let inst_id = instance_id;
         drop(_guard);
-        tokio::spawn(async move {
-            let lock = engine.instance_lock(inst_id).await;
-            let _guard = lock.lock().await;
-            let instance = match engine.load_instance(inst_id).await {
-                Ok(i) => i,
-                Err(e) => {
-                    warn!(instance_id = %inst_id, error = %e, "failed to load instance after resume");
-                    engine.instance_locks.write().await.remove(&inst_id);
-                    return;
-                }
-            };
-            if let Err(e) = engine.run_loop(instance).await {
-                warn!(instance_id = %inst_id, error = %e, "workflow execution failed after resume");
-                match engine.store.get_instance(inst_id) {
-                    Ok(Some(mut inst)) if !matches!(
-                        inst.status,
-                        WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Killed
-                    ) => {
-                        inst.status = WorkflowStatus::Failed;
-                        inst.error = Some(format!("{e}"));
-                        inst.completed_at_ms = Some(now_ms());
-                        inst.updated_at_ms = now_ms();
-                        if let Err(persist_err) = engine.store.update_instance(&inst) {
-                            warn!(instance_id = %inst_id, error = %persist_err, "failed to persist Failed status");
-                        }
-                        engine.event_emitter.emit(WorkflowEvent::InstanceFailed {
-                            instance_id: inst_id,
-                            error: inst.error.clone().unwrap_or_default(),
-                        }).await;
-                    }
-                    _ => {}
-                }
-                engine.instance_locks.write().await.remove(&inst_id);
+        tokio::spawn(
+            async move {
+                engine.run_locked_instance(inst_id, "after resume").await;
             }
-        }.instrument(tracing::info_span!("service", service = "workflows")));
+            .instrument(tracing::info_span!("service", service = "workflows")),
+        );
 
         Ok(())
     }
@@ -967,41 +1045,12 @@ impl WorkflowEngine {
             let engine = self.clone_engine();
             let inst_id = instance_id;
             drop(_guard);
-            tokio::spawn(async move {
-                let lock = engine.instance_lock(inst_id).await;
-                let _guard = lock.lock().await;
-                let instance = match engine.load_instance(inst_id).await {
-                    Ok(i) => i,
-                    Err(e) => {
-                        warn!(instance_id = %inst_id, error = %e, "failed to load instance after preview response");
-                        engine.instance_locks.write().await.remove(&inst_id);
-                        return;
-                    }
-                };
-                if let Err(e) = engine.run_loop(instance).await {
-                    warn!(instance_id = %inst_id, error = %e, "workflow execution failed after preview response");
-                    match engine.store.get_instance(inst_id) {
-                        Ok(Some(mut inst)) if !matches!(
-                            inst.status,
-                            WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Killed
-                        ) => {
-                            inst.status = WorkflowStatus::Failed;
-                            inst.error = Some(format!("{e}"));
-                            inst.completed_at_ms = Some(now_ms());
-                            inst.updated_at_ms = now_ms();
-                            if let Err(persist_err) = engine.store.update_instance(&inst) {
-                                warn!(instance_id = %inst_id, error = %persist_err, "failed to persist Failed status");
-                            }
-                            engine.event_emitter.emit(WorkflowEvent::InstanceFailed {
-                                instance_id: inst_id,
-                                error: inst.error.clone().unwrap_or_default(),
-                            }).await;
-                        }
-                        _ => {}
-                    }
-                    engine.instance_locks.write().await.remove(&inst_id);
+            tokio::spawn(
+                async move {
+                    engine.run_locked_instance(inst_id, "after preview response").await;
                 }
-            }.instrument(tracing::info_span!("service", service = "workflows")));
+                .instrument(tracing::info_span!("service", service = "workflows")),
+            );
 
             return Ok(());
         }
@@ -1064,42 +1113,12 @@ impl WorkflowEngine {
         let inst_id = instance_id;
         // Drop the lock before spawning — the background task re-acquires it.
         drop(_guard);
-        tokio::spawn(async move {
-            let lock = engine.instance_lock(inst_id).await;
-            let _guard = lock.lock().await;
-            // Reload from store to pick up the persisted state.
-            let instance = match engine.load_instance(inst_id).await {
-                Ok(i) => i,
-                Err(e) => {
-                    warn!(instance_id = %inst_id, error = %e, "failed to load instance after gate response");
-                    engine.instance_locks.write().await.remove(&inst_id);
-                    return;
-                }
-            };
-            if let Err(e) = engine.run_loop(instance).await {
-                warn!(instance_id = %inst_id, error = %e, "workflow execution failed after gate response");
-                match engine.store.get_instance(inst_id) {
-                    Ok(Some(mut inst)) if !matches!(
-                        inst.status,
-                        WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Killed
-                    ) => {
-                        inst.status = WorkflowStatus::Failed;
-                        inst.error = Some(format!("{e}"));
-                        inst.completed_at_ms = Some(now_ms());
-                        inst.updated_at_ms = now_ms();
-                        if let Err(persist_err) = engine.store.update_instance(&inst) {
-                            warn!(instance_id = %inst_id, error = %persist_err, "failed to persist Failed status");
-                        }
-                        engine.event_emitter.emit(WorkflowEvent::InstanceFailed {
-                            instance_id: inst_id,
-                            error: inst.error.clone().unwrap_or_default(),
-                        }).await;
-                    }
-                    _ => {}
-                }
-                engine.instance_locks.write().await.remove(&inst_id);
+        tokio::spawn(
+            async move {
+                engine.run_locked_instance(inst_id, "after gate response").await;
             }
-        }.instrument(tracing::info_span!("service", service = "workflows")));
+            .instrument(tracing::info_span!("service", service = "workflows")),
+        );
 
         Ok(())
     }
@@ -1182,41 +1201,12 @@ impl WorkflowEngine {
         let engine = self.clone_engine();
         let inst_id = instance_id;
         drop(_guard);
-        tokio::spawn(async move {
-            let lock = engine.instance_lock(inst_id).await;
-            let _guard = lock.lock().await;
-            let instance = match engine.load_instance(inst_id).await {
-                Ok(i) => i,
-                Err(e) => {
-                    warn!(instance_id = %inst_id, error = %e, "failed to load instance after event response");
-                    engine.instance_locks.write().await.remove(&inst_id);
-                    return;
-                }
-            };
-            if let Err(e) = engine.run_loop(instance).await {
-                warn!(instance_id = %inst_id, error = %e, "workflow execution failed after event response");
-                match engine.store.get_instance(inst_id) {
-                    Ok(Some(mut inst)) if !matches!(
-                        inst.status,
-                        WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Killed
-                    ) => {
-                        inst.status = WorkflowStatus::Failed;
-                        inst.error = Some(format!("{e}"));
-                        inst.completed_at_ms = Some(now_ms());
-                        inst.updated_at_ms = now_ms();
-                        if let Err(persist_err) = engine.store.update_instance(&inst) {
-                            warn!(instance_id = %inst_id, error = %persist_err, "failed to persist Failed status");
-                        }
-                        engine.event_emitter.emit(WorkflowEvent::InstanceFailed {
-                            instance_id: inst_id,
-                            error: inst.error.clone().unwrap_or_default(),
-                        }).await;
-                    }
-                    _ => {}
-                }
-                engine.instance_locks.write().await.remove(&inst_id);
+        tokio::spawn(
+            async move {
+                engine.run_locked_instance(inst_id, "after event response").await;
             }
-        }.instrument(tracing::info_span!("service", service = "workflows")));
+            .instrument(tracing::info_span!("service", service = "workflows")),
+        );
 
         Ok(())
     }
@@ -1313,7 +1303,10 @@ impl WorkflowEngine {
             })
             .await;
 
-        self.run_loop(instance).await?;
+        let res = self.run_loop(instance).await;
+        drop(_guard);
+        self.try_prune_instance_lock(instance_id, &lock).await;
+        res?;
         Ok(())
     }
 
@@ -1335,14 +1328,29 @@ impl WorkflowEngine {
             // Check kill/pause flags
             if self.killed.read().await.contains(&instance.id) {
                 self.killed.write().await.remove(&instance.id);
-                self.instance_locks.write().await.remove(&instance.id);
                 return Ok(());
             }
             if self.paused.read().await.contains(&instance.id) {
-                instance.status = WorkflowStatus::Paused;
-                instance.updated_at_ms = now_ms();
-                let store = &self.store;
-                store.update_instance(&instance)?;
+                if !matches!(
+                    instance.status,
+                    WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Killed
+                ) {
+                    instance.status = WorkflowStatus::Paused;
+                    instance.updated_at_ms = now_ms();
+                    let store = &self.store;
+                    store.update_instance(&instance)?;
+                }
+                return Ok(());
+            }
+            // Authoritative status guard: if another operation (pause/kill/etc.)
+            // already transitioned the persisted status and cleared its flag
+            // before this task acquired the lock, do not execute any steps.
+            if instance.status != WorkflowStatus::Running {
+                debug!(
+                    instance_id = %instance.id,
+                    status = ?instance.status,
+                    "run_loop exiting: instance is not in Running state"
+                );
                 return Ok(());
             }
 
@@ -1413,7 +1421,6 @@ impl WorkflowEngine {
                             })
                             .await;
                         self.killed.write().await.remove(&instance.id);
-                        self.instance_locks.write().await.remove(&instance.id);
                         return Ok(());
                     }
                     warn!(
@@ -1539,16 +1546,14 @@ impl WorkflowEngine {
                     }
                 }
 
-                // Clean up in-memory state for terminal and idle instances.
-                // Locks are recreated on-demand when an instance resumes.
+                // Clean up in-memory killed flag for terminal instances.
+                // Per-instance locks are safely pruned by the outer lock holder
+                // via `try_prune_instance_lock` after releasing the mutex guard.
                 if matches!(
                     instance.status,
                     WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Killed
                 ) {
                     self.killed.write().await.remove(&instance.id);
-                }
-                if !matches!(instance.status, WorkflowStatus::Running) {
-                    self.instance_locks.write().await.remove(&instance.id);
                 }
 
                 // Spawn background timers for any delay steps that are waiting
@@ -1747,7 +1752,6 @@ impl WorkflowEngine {
                                             })
                                             .await;
                                         self.killed.write().await.remove(&instance.id);
-                                        self.instance_locks.write().await.remove(&instance.id);
                                         return Ok(());
                                     }
                                     ErrorOutcome::Retry | ErrorOutcome::Skipped => {}
@@ -1771,7 +1775,6 @@ impl WorkflowEngine {
                                                 })
                                                 .await;
                                             self.killed.write().await.remove(&instance.id);
-                                            self.instance_locks.write().await.remove(&instance.id);
                                             return Ok(());
                                         }
                                     }
@@ -1883,7 +1886,6 @@ impl WorkflowEngine {
                                     })
                                     .await;
                                 self.killed.write().await.remove(&instance.id);
-                                self.instance_locks.write().await.remove(&instance.id);
                                 return Ok(());
                             }
                             ErrorOutcome::Retry | ErrorOutcome::Skipped => {
@@ -1906,7 +1908,6 @@ impl WorkflowEngine {
                                         })
                                         .await;
                                     self.killed.write().await.remove(&instance.id);
-                                    self.instance_locks.write().await.remove(&instance.id);
                                     return Ok(());
                                 }
                             }
@@ -2270,42 +2271,12 @@ impl WorkflowEngine {
                     );
 
                     let engine = self.clone_engine();
-                    let handle = tokio::spawn(async move {
-                        let lock = engine.instance_lock(inst_id).await;
-                        let _guard = lock.lock().await;
-
-                        let instance = match engine.load_instance(inst_id).await {
-                            Ok(i) => i,
-                            Err(e) => {
-                                warn!(instance_id = %inst_id, error = %e, "failed to reload instance for recovery");
-                                engine.instance_locks.write().await.remove(&inst_id);
-                                return;
-                            }
-                        };
-                        if let Err(e) = engine.run_loop(instance).await {
-                            warn!(instance_id = %inst_id, error = %e, "recovered instance failed");
-                            match engine.store.get_instance(inst_id) {
-                                Ok(Some(mut inst)) if !matches!(
-                                    inst.status,
-                                    WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Killed
-                                ) => {
-                                    inst.status = WorkflowStatus::Failed;
-                                    inst.error = Some(format!("{e}"));
-                                    inst.completed_at_ms = Some(now_ms());
-                                    inst.updated_at_ms = now_ms();
-                                    if let Err(persist_err) = engine.store.update_instance(&inst) {
-                                        warn!(instance_id = %inst_id, error = %persist_err, "failed to persist Failed status after recovery error");
-                                    }
-                                    engine.event_emitter.emit(WorkflowEvent::InstanceFailed {
-                                        instance_id: inst_id,
-                                        error: inst.error.clone().unwrap_or_default(),
-                                    }).await;
-                                }
-                                _ => {}
-                            }
-                            engine.instance_locks.write().await.remove(&inst_id);
+                    let handle = tokio::spawn(
+                        async move {
+                            engine.run_locked_instance(inst_id, "during recovery").await;
                         }
-                    }.instrument(tracing::info_span!("service", service = "workflows")));
+                        .instrument(tracing::info_span!("service", service = "workflows")),
+                    );
                     handles.push(handle);
                 }
                 WorkflowStatus::WaitingOnInput | WorkflowStatus::WaitingOnEvent => {
@@ -5498,5 +5469,168 @@ mod tests {
         assert_eq!(instance.status, WorkflowStatus::Completed);
         assert_eq!(instance.step_states["read_vars"].status, StepStatus::Completed);
         assert_eq!(instance.variables["counter"], 99);
+    }
+
+    #[tokio::test]
+    async fn test_run_loop_does_not_execute_when_status_already_paused_or_killed() {
+        let store = Arc::new(WorkflowStore::in_memory().unwrap());
+        let executor = Arc::new(TestExecutor::new());
+        let emitter = Arc::new(TestEmitter::new());
+        let engine = WorkflowEngine::new(store.clone(), executor.clone(), emitter.clone());
+
+        let instance = engine
+            .setup_instance(
+                set_variable_workflow(),
+                serde_json::json!({}),
+                "session-1".into(),
+                None,
+                vec![],
+                None,
+                None,
+                ExecutionMode::Normal,
+            )
+            .await
+            .unwrap();
+        let inst_id = instance.id;
+
+        // Simulate kill() running in the window before a spawned run_loop
+        // acquires the lock (clearing self.killed and persisting Killed).
+        engine.kill(inst_id).await.unwrap();
+        assert_eq!(store.get_instance(inst_id).unwrap().unwrap().status, WorkflowStatus::Killed);
+
+        // Now the delayed background task enters run_locked_instance.
+        engine.run_locked_instance(inst_id, "delayed after kill").await;
+
+        // Status must remain Killed and pending steps must NOT have executed.
+        let after = store.get_instance(inst_id).unwrap().unwrap();
+        assert_eq!(after.status, WorkflowStatus::Killed);
+        assert_eq!(after.step_states["read_vars"].status, StepStatus::Pending);
+        assert_eq!(executor.tool_call_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_try_prune_instance_lock_preserves_lock_while_contended() {
+        let store = Arc::new(WorkflowStore::in_memory().unwrap());
+        let executor = Arc::new(TestExecutor::new());
+        let emitter = Arc::new(TestEmitter::new());
+        let engine = WorkflowEngine::new(store, executor, emitter);
+
+        let lock_a = engine.instance_lock(42).await;
+        let lock_b = engine.instance_lock(42).await;
+        assert!(Arc::ptr_eq(&lock_a, &lock_b));
+
+        // While lock_b still holds a reference, pruning from lock_a must NOT
+        // remove the entry (preventing a third caller from getting a distinct mutex).
+        engine.try_prune_instance_lock(42, &lock_a).await;
+        let lock_c = engine.instance_lock(42).await;
+        assert!(Arc::ptr_eq(&lock_b, &lock_c));
+
+        // Once only one external reference remains, pruning succeeds.
+        drop(lock_a);
+        drop(lock_b);
+        engine.try_prune_instance_lock(42, &lock_c).await;
+        assert!(!engine.instance_locks.read().await.contains_key(&42));
+    }
+
+    #[tokio::test]
+    async fn test_invalid_trigger_inputs_do_not_commit_idempotency_barrier() {
+        let def = WorkflowDefinition {
+            id: generate_workflow_id(),
+            name: "trigger-validate-before-barrier".into(),
+            version: "1.0".into(),
+            description: None,
+            variables: serde_json::json!({"type": "object", "properties": {}}),
+            steps: vec![StepDef {
+                id: "start".into(),
+                step_type: StepType::Trigger {
+                    trigger: TriggerDef {
+                        trigger_type: TriggerType::Manual {
+                            inputs: vec![],
+                            input_schema: Some(serde_json::json!({
+                                "type": "object",
+                                "required": ["required_field"],
+                                "properties": {
+                                    "required_field": { "type": "string" }
+                                }
+                            })),
+                        },
+                    },
+                },
+                outputs: HashMap::new(),
+                on_error: None,
+                next: vec![],
+                timeout_secs: None,
+                designer_x: None,
+                designer_y: None,
+            }],
+            output: None,
+            requested_tools: vec![],
+            permissions: vec![],
+            attachments: vec![],
+            tests: vec![],
+            mode: WorkflowMode::default(),
+            result_message: None,
+            bundled: false,
+            archived: false,
+            triggers_paused: false,
+        };
+
+        let store = Arc::new(WorkflowStore::in_memory().unwrap());
+        let executor = Arc::new(TestExecutor::new());
+        let emitter = Arc::new(TestEmitter::new());
+        let engine = Arc::new(WorkflowEngine::new(store.clone(), executor, emitter));
+
+        let barrier = LaunchIdempotency::TriggerDedup {
+            definition_name: def.name.clone(),
+            external_id: "evt-invalid-inputs".into(),
+        };
+
+        // Missing required_field must fail validation BEFORE committing dedup or instance.
+        let err = engine
+            .launch_background_idempotent(
+                def.clone(),
+                serde_json::json!({}),
+                "session-1".into(),
+                None,
+                vec![],
+                None,
+                None,
+                ExecutionMode::Normal,
+                Some(&barrier),
+            )
+            .await;
+        assert!(err.is_err(), "invalid trigger inputs should fail");
+        assert!(
+            !store.is_trigger_seen(&def.name, "evt-invalid-inputs").unwrap(),
+            "failed validation must not commit an orphan dedup entry"
+        );
+        assert_eq!(
+            store.list_instances(&InstanceFilter::default()).unwrap().total,
+            0,
+            "failed validation must not persist an incomplete instance"
+        );
+
+        // Retrying with valid inputs succeeds and persists trigger outputs atomically.
+        let id = engine
+            .launch_background_idempotent(
+                def.clone(),
+                serde_json::json!({"required_field": "ok"}),
+                "session-1".into(),
+                None,
+                vec![],
+                None,
+                None,
+                ExecutionMode::Normal,
+                Some(&barrier),
+            )
+            .await
+            .unwrap()
+            .expect("valid retry should succeed");
+        let persisted = store.get_instance(id).unwrap().unwrap();
+        assert_eq!(persisted.step_states["start"].status, StepStatus::Completed);
+        assert_eq!(
+            persisted.step_states["start"].outputs.as_ref().unwrap()["required_field"],
+            "ok"
+        );
     }
 }

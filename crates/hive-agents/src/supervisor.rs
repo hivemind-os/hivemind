@@ -1,5 +1,6 @@
 use crate::types::AgentSummary;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -12,7 +13,7 @@ use hive_loop::{
 use hive_model::ModelRouter;
 use hive_tools::ToolRegistry;
 use parking_lot::Mutex;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn, Instrument};
@@ -65,12 +66,18 @@ impl AgentSendHandle {
             }
         }
 
-        // Clone inbox_tx and drop DashMap ref before awaiting send.
+        // Clone inbox_tx and increment dispatched_generation for executing work
+        // before dropping the DashMap ref and awaiting send.
+        let is_executing =
+            matches!(msg, AgentMessage::Task { .. } | AgentMessage::Feedback { .. });
         let inbox_tx = {
             let handle = self
                 .agents
                 .get(agent_id)
                 .ok_or_else(|| AgentError::AgentNotFound(agent_id.to_string()))?;
+            if is_executing {
+                handle.dispatched_generation.fetch_add(1, AtomicOrdering::AcqRel);
+            }
             handle.inbox_tx.clone()
         };
 
@@ -94,6 +101,10 @@ pub struct AgentSupervisor {
     event_history: Arc<DashMap<String, Vec<SupervisorEvent>>>,
     event_tx: broadcast::Sender<SupervisorEvent>,
     execution: Option<AgentExecutionContext>,
+    /// Short synchronous lock serializing parent-child tree mutations across
+    /// `spawn_agent` and `kill_agent` so kill cascades cannot race with child
+    /// insertion and leave orphaned agents (verified by AgentSupervision.tla).
+    lifecycle_lock: Arc<Mutex<()>>,
     /// Cached persona-specific tool registries + skill catalogs. Keyed by
     /// persona ID. Populated lazily when agents are spawned with a persona
     /// different from the session persona.
@@ -122,6 +133,7 @@ impl AgentSupervisor {
             event_history,
             event_tx,
             execution: None,
+            lifecycle_lock: Arc::new(Mutex::new(())),
             persona_registries: Arc::new(DashMap::new()),
             telemetry,
             _event_listener,
@@ -206,7 +218,9 @@ impl AgentSupervisor {
                 persona_tool_factory,
                 session_persona_id,
                 code_session_registry: None,
+                workspace_classification: None,
             }),
+            lifecycle_lock: Arc::new(Mutex::new(())),
             persona_registries: Arc::new(DashMap::new()),
             telemetry,
             _event_listener,
@@ -245,15 +259,21 @@ impl AgentSupervisor {
                         SupervisorEvent::AllComplete { .. } => None,
                     };
 
-                    // Update agent status when applicable
+                    // Update agent status when applicable.
+                    // `Terminating` is sticky: never allow an earlier queued
+                    // non-terminal status event to overwrite `Terminating`
+                    // (verified by AgentSupervision.tla).
                     if let SupervisorEvent::AgentStatusChanged { ref agent_id, ref status } = event
                     {
                         if let Some(mut handle) = agents.get_mut(agent_id) {
-                            // Clear last_error when transitioning away from Error
-                            if *status != AgentStatus::Error {
-                                handle.last_error = None;
+                            let blocked_by_terminating = handle.status == AgentStatus::Terminating
+                                && !matches!(status, AgentStatus::Done | AgentStatus::Error);
+                            if !blocked_by_terminating {
+                                if *status != AgentStatus::Error {
+                                    handle.last_error = None;
+                                }
+                                handle.status = status.clone();
                             }
-                            handle.status = status.clone();
                         }
                     }
 
@@ -384,6 +404,17 @@ impl AgentSupervisor {
         }
     }
 
+    /// Set a live workspace classification provider so child agents resolve
+    /// file-read classifications and escalate their shared high-water mark.
+    pub fn set_workspace_classification_provider(
+        &mut self,
+        provider: crate::runner::WorkspaceClassificationProvider,
+    ) {
+        if let Some(ref mut exec) = self.execution {
+            exec.workspace_classification = Some(provider);
+        }
+    }
+
     /// Spawn an agent from a spec. Returns the agent's ID.
     ///
     /// `parent_id` is the ID of the agent that spawned this one, or `None` if
@@ -410,19 +441,29 @@ impl AgentSupervisor {
         let (inbox_tx, inbox_rx) = mpsc::channel::<AgentMessage>(AGENT_INBOX_CAPACITY);
         let interaction_gate = Arc::new(UserInteractionGate::new());
         let cancellation_token = CancellationToken::new();
+        let effective_data_class = Arc::new(AtomicU8::new(spec.data_class.to_i64() as u8));
+        let dispatched_generation = Arc::new(AtomicU64::new(0));
+        let (completion_tx, _) = watch::channel(None);
+        let completion_tx = Arc::new(completion_tx);
 
-        // Atomically claim the slot. If already taken, return error.
-        // Using entry() prevents the TOCTOU race between contains_key and insert.
+        // Atomically verify parent liveness and claim the child slot under
+        // `lifecycle_lock` so a concurrent `kill_agent(parent)` cannot race
+        // between parent check and child insertion (verified by AgentSupervision.tla).
         {
-            // Reject if parent is terminating (being killed). This prevents
-            // orphaned children from being spawned during a kill cascade.
+            let _lifecycle = self.lifecycle_lock.lock();
             if let Some(ref pid) = parent_id {
-                if let Some(handle) = self.agents.get(pid) {
-                    if handle.status == AgentStatus::Terminating {
+                match self.agents.get(pid) {
+                    Some(handle) if handle.status == AgentStatus::Terminating => {
                         return Err(AgentError::TopologyError(format!(
                             "parent agent '{pid}' is terminating"
                         )));
                     }
+                    None => {
+                        return Err(AgentError::TopologyError(format!(
+                            "parent agent '{pid}' does not exist"
+                        )));
+                    }
+                    Some(_) => {}
                 }
             }
 
@@ -453,6 +494,9 @@ impl AgentSupervisor {
                         permissions: None,
                         final_result: None,
                         cancellation_token: cancellation_token.clone(),
+                        effective_data_class: Arc::clone(&effective_data_class),
+                        dispatched_generation: Arc::clone(&dispatched_generation),
+                        completion_tx: Arc::clone(&completion_tx),
                     });
                 }
             }
@@ -508,10 +552,15 @@ impl AgentSupervisor {
             let conversation_journal = Arc::new(Mutex::new(ConversationJournal::default()));
             runner.conversation_journal = Some(Arc::clone(&conversation_journal));
             runner.set_cancellation_token(cancellation_token.clone());
+            runner.set_effective_data_class(Arc::clone(&effective_data_class));
+            runner.set_completion_tx(Arc::clone(&completion_tx));
 
             if let Some(execution) = &self.execution {
                 runner.knowledge_query_handler = execution.knowledge_query_handler.clone();
                 runner.code_session_registry = execution.code_session_registry.clone();
+                if let Some(ref provider) = execution.workspace_classification {
+                    runner.set_workspace_classification_provider(Arc::clone(provider));
+                }
             }
 
             let task = tokio::spawn(runner.run());
@@ -522,12 +571,31 @@ impl AgentSupervisor {
 
         match setup_result {
             Ok((resolved_tools, effective_permissions, conversation_journal, task)) => {
-                // Update the placeholder with the fully-initialized handle.
-                if let Some(mut handle) = self.agents.get_mut(&id) {
-                    handle.resolved_tools = resolved_tools;
-                    handle.task = Some(task);
-                    handle.conversation_journal = Some(conversation_journal);
-                    handle.permissions = Some(effective_permissions);
+                // Re-check under lifecycle_lock: if a kill cascade removed or
+                // marked this placeholder Terminating while async setup ran,
+                // abort the spawned task instead of leaving an orphan.
+                let mut aborted = false;
+                {
+                    let _lifecycle = self.lifecycle_lock.lock();
+                    if let Some(mut handle) = self.agents.get_mut(&id) {
+                        if handle.status == AgentStatus::Terminating {
+                            task.abort();
+                            aborted = true;
+                        } else {
+                            handle.resolved_tools = resolved_tools;
+                            handle.task = Some(task);
+                            handle.conversation_journal = Some(conversation_journal);
+                            handle.permissions = Some(effective_permissions);
+                        }
+                    } else {
+                        task.abort();
+                        aborted = true;
+                    }
+                }
+                if aborted {
+                    return Err(AgentError::TopologyError(format!(
+                        "agent '{id}' was terminated during spawn setup"
+                    )));
                 }
             }
             Err(e) => {
@@ -626,13 +694,19 @@ impl AgentSupervisor {
             }
         }
 
-        // Clone inbox_tx and drop DashMap ref before awaiting send.
+        // Clone inbox_tx and advance dispatched_generation for executing work
+        // before dropping the DashMap ref and awaiting send.
         // Holding a DashMap Ref across .await blocks the entire shard.
+        let is_executing =
+            matches!(msg, AgentMessage::Task { .. } | AgentMessage::Feedback { .. });
         let inbox_tx = {
             let handle = self
                 .agents
                 .get(agent_id)
                 .ok_or_else(|| AgentError::AgentNotFound(agent_id.to_string()))?;
+            if is_executing {
+                handle.dispatched_generation.fetch_add(1, AtomicOrdering::AcqRel);
+            }
             handle.inbox_tx.clone()
         };
 
@@ -712,39 +786,50 @@ impl AgentSupervisor {
     /// new children under any agent in the subtree while the kill is in
     /// progress.
     pub async fn kill_agent(&self, agent_id: &str) -> Result<(), AgentError> {
-        // Mark the entire subtree as Terminating so concurrent spawn_agent
-        // calls will reject children under any of these agents.
-        let descendant_ids = self.get_descendant_ids(agent_id);
-        for id in &descendant_ids {
-            if let Some(mut handle) = self.agents.get_mut(id) {
-                handle.status = AgentStatus::Terminating;
+        // Loop under `lifecycle_lock` until all direct children of `agent_id`
+        // have been recursively killed and removed, then atomically remove
+        // `agent_id` itself. Because `agent_id` is marked `Terminating` under
+        // `lifecycle_lock` first, no concurrent `spawn_agent` can insert new
+        // children under it (verified by AgentSupervision.tla).
+        let removed_handle = loop {
+            let children: Vec<String> = {
+                let _lifecycle = self.lifecycle_lock.lock();
+                if !self.agents.contains_key(agent_id) {
+                    return Err(AgentError::AgentNotFound(agent_id.to_string()));
+                }
+                let descendant_ids = self.get_descendant_ids(agent_id);
+                for id in &descendant_ids {
+                    if let Some(mut handle) = self.agents.get_mut(id) {
+                        handle.status = AgentStatus::Terminating;
+                    }
+                }
+                let direct_children: Vec<String> = self
+                    .agents
+                    .iter()
+                    .filter(|entry| entry.value().parent_id.as_deref() == Some(agent_id))
+                    .map(|entry| entry.key().clone())
+                    .collect();
+
+                if direct_children.is_empty() {
+                    if let Some(handle) = self.agents.get(agent_id) {
+                        handle.cancellation_token.cancel();
+                        handle.interaction_gate.close();
+                    }
+                    break self.agents.remove(agent_id).map(|(_, h)| h);
+                }
+                direct_children
+            };
+
+            // Kill children first (depth-first cascade) outside lifecycle_lock.
+            for child_id in children {
+                if let Err(e) = Box::pin(self.kill_agent(&child_id)).await {
+                    warn!(agent = %child_id, parent = %agent_id, error = %e, "failed to kill child agent");
+                }
             }
-        }
+        };
 
-        // Collect child agents (those with parent_id == agent_id) for recursive kill.
-        let children: Vec<String> = self
-            .agents
-            .iter()
-            .filter(|entry| entry.value().parent_id.as_deref() == Some(agent_id))
-            .map(|entry| entry.key().clone())
-            .collect();
-
-        // Kill children first (depth-first cascade)
-        for child_id in children {
-            if let Err(e) = Box::pin(self.kill_agent(&child_id)).await {
-                warn!(agent = %child_id, parent = %agent_id, error = %e, "failed to kill child agent");
-            }
-        }
-
-        // Close the interaction gate and cancel the token to interrupt
-        // in-flight model/tool calls before sending the Kill signal.
-        if let Some(handle) = self.agents.get(agent_id) {
-            handle.cancellation_token.cancel();
-            handle.interaction_gate.close();
-        }
-
-        // Remove from map — dropping inbox_tx ensures the runner exits
-        if let Some((_, mut handle)) = self.agents.remove(agent_id) {
+        // Dropping inbox_tx ensures the runner exits
+        if let Some(mut handle) = removed_handle {
             if let Err(e) = handle.inbox_tx.send(AgentMessage::Control(ControlSignal::Kill)).await {
                 debug!(agent = %agent_id, error = %e, "failed to send kill signal to agent inbox");
             }
@@ -942,62 +1027,124 @@ impl AgentSupervisor {
         self.agents.len()
     }
 
+    /// Return the monotonic high-water `DataClass` touched by an agent.
+    pub fn get_agent_data_class(&self, agent_id: &str) -> Option<hive_classification::DataClass> {
+        self.agents.get(agent_id).map(|h| {
+            let raw = h.effective_data_class.load(AtomicOrdering::Acquire) as i64;
+            hive_classification::DataClass::from_i64(raw).unwrap_or(h.spec.data_class)
+        })
+    }
+
     /// Wait for a specific agent to complete. Returns `(status, result)`.
-    /// If the agent is already done, returns immediately.
+    /// If the agent has already completed the current dispatched task generation
+    /// (or reached a terminal state), returns immediately.
     pub async fn wait_for_agent(
         &self,
         agent_id: &str,
         timeout: std::time::Duration,
     ) -> Result<(String, Option<String>), AgentError> {
+        let format_completion = |c: &crate::runner::AgentCompletion| -> (String, Option<String>) {
+            let status_str = match c.status {
+                AgentStatus::Waiting => "done".to_string(),
+                ref other => status_string(other),
+            };
+            (status_str, Some(c.result.clone()))
+        };
+
         // Subscribe BEFORE checking status to avoid a race where the agent
         // completes between the status check and the subscribe call.
         let mut rx = self.event_tx.subscribe();
         let target = agent_id.to_string();
 
-        // Now check if already completed — if yes, return immediately.
-        if let Some(handle) = self.agents.get(agent_id) {
-            match handle.status {
-                AgentStatus::Done | AgentStatus::Error => {
-                    let status = status_string(&handle.status);
-                    return Ok((status, handle.final_result.clone()));
+        // Snapshot target_gen and subscribe to the synchronous completion watch
+        // (immune to broadcast lag and stale prior-task completions on keep-alive agents).
+        let (target_gen, mut completion_rx) = if let Some(handle) = self.agents.get(agent_id) {
+            let target_gen = handle.dispatched_generation.load(AtomicOrdering::Acquire);
+            let watch_rx = handle.completion_tx.subscribe();
+            if let Some(ref completion) = *watch_rx.borrow() {
+                if completion.terminal || (target_gen > 0 && completion.generation >= target_gen) {
+                    return Ok(format_completion(completion));
                 }
-                _ => {}
+            } else if target_gen == 0 {
+                // Fallback for synthetic handle-status updates without an AgentRunner watch.
+                if matches!(handle.status, AgentStatus::Done | AgentStatus::Error) {
+                    return Ok((status_string(&handle.status), handle.final_result.clone()));
+                }
             }
+            (target_gen, watch_rx)
         } else {
             return Err(AgentError::AgentNotFound(agent_id.to_string()));
-        }
+        };
 
-        // Wait for AgentCompleted event
+        let required_gen = target_gen.max(1);
+
+        // Wait for AgentCompleted via either the synchronous per-agent completion
+        // watch or the broadcast channel (verified by AgentSupervision.tla).
         match tokio::time::timeout(timeout, async {
             loop {
-                match rx.recv().await {
-                    Ok(SupervisorEvent::AgentCompleted { agent_id: ref id, ref result })
-                        if *id == target =>
-                    {
-                        // Read final status from handle (may be updated by event listener)
-                        let status = self
-                            .agents
-                            .get(&target)
-                            .map(|h| status_string(&h.status))
-                            .unwrap_or_else(|| "done".to_string());
-                        return Ok((status, Some(result.clone())));
-                    }
-                    Ok(_) => continue,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        return Err(AgentError::ChannelClosed(
-                            "supervisor event channel closed".into(),
-                        ));
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(skipped = n, agent = %target, "lagged while waiting for agent");
-                        // Re-check status — the completion event may have been in the skipped batch
-                        if let Some(handle) = self.agents.get(&target) {
-                            if matches!(handle.status, AgentStatus::Done | AgentStatus::Error) {
-                                let status = status_string(&handle.status);
-                                return Ok((status, handle.final_result.clone()));
+                tokio::select! {
+                    biased;
+                    changed = completion_rx.changed() => {
+                        match changed {
+                            Ok(()) => {
+                                let snapshot = completion_rx.borrow().clone();
+                                if let Some(ref completion) = snapshot {
+                                    if completion.terminal || completion.generation >= required_gen {
+                                        return Ok(format_completion(completion));
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let snapshot = completion_rx.borrow().clone();
+                                if let Some(ref completion) = snapshot {
+                                    if completion.terminal || completion.generation >= required_gen {
+                                        return Ok(format_completion(completion));
+                                    }
+                                }
+                                return Ok(("done".to_string(), None));
                             }
                         }
-                        continue;
+                    }
+                    ev = rx.recv() => {
+                        match ev {
+                            Ok(SupervisorEvent::AgentCompleted { agent_id: ref id, ref result })
+                                if *id == target =>
+                            {
+                                // Ignore stale broadcast completion events from an earlier
+                                // task generation on a keep-alive agent.
+                                if let Some(ref completion) = *completion_rx.borrow() {
+                                    if !completion.terminal && completion.generation < required_gen {
+                                        continue;
+                                    }
+                                    return Ok(format_completion(completion));
+                                }
+                                let status = self
+                                    .agents
+                                    .get(&target)
+                                    .map(|h| status_string(&h.status))
+                                    .unwrap_or_else(|| "done".to_string());
+                                return Ok((status, Some(result.clone())));
+                            }
+                            Ok(_) => continue,
+                            Err(broadcast::error::RecvError::Closed) => {
+                                return Err(AgentError::ChannelClosed(
+                                    "supervisor event channel closed".into(),
+                                ));
+                            }
+                            Err(broadcast::error::RecvError::Lagged(n)) => {
+                                tracing::warn!(skipped = n, agent = %target, "lagged while waiting for agent");
+                                // Re-check synchronous completion watch (generation-aware).
+                                if let Some(ref completion) = *completion_rx.borrow() {
+                                    if completion.terminal || completion.generation >= required_gen {
+                                        return Ok(format_completion(completion));
+                                    }
+                                }
+                                if !self.agents.contains_key(&target) {
+                                    return Ok(("done".to_string(), None));
+                                }
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -1687,5 +1834,143 @@ mod tests {
         // the full tree was cleaned up)
         sup.kill_agent(&root).await.unwrap();
         assert_eq!(sup.agent_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn terminating_status_is_sticky_against_queued_events() {
+        let sup = test_supervisor();
+        let id = sup.spawn_agent(test_spec("sticky"), None, None, None, None).await.unwrap();
+
+        sup.agents.get_mut(&id).unwrap().status = AgentStatus::Terminating;
+
+        // Emit stale non-terminal status transitions on the broadcast channel.
+        let _ = sup.event_tx.send(SupervisorEvent::AgentStatusChanged {
+            agent_id: id.clone(),
+            status: AgentStatus::Active,
+        });
+        let _ = sup.event_tx.send(SupervisorEvent::AgentStatusChanged {
+            agent_id: id.clone(),
+            status: AgentStatus::Waiting,
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert_eq!(
+            sup.get_agent_status(&id),
+            Some(AgentStatus::Terminating),
+            "Terminating must not revert to Active/Waiting from queued events"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_rejects_missing_parent() {
+        let sup = test_supervisor();
+        let res = sup
+            .spawn_agent(test_spec("orphan"), Some("dead-parent".to_string()), None, None, None)
+            .await;
+        assert!(matches!(res, Err(AgentError::TopologyError(_))));
+        assert_eq!(sup.agent_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_for_agent_returns_even_after_broadcast_lag() {
+        // Tiny broadcast buffer so extra events force RecvError::Lagged.
+        let sup = Arc::new(AgentSupervisor::new(2, None));
+        let id = sup.spawn_agent(test_spec("laggy"), None, None, None, None).await.unwrap();
+
+        // Start waiting BEFORE task completes.
+        let sup_wait = Arc::clone(&sup);
+        let id_wait = id.clone();
+        let wait_handle = tokio::spawn(async move {
+            sup_wait.wait_for_agent(&id_wait, std::time::Duration::from_secs(2)).await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // Flood the broadcast channel while sending the task so broadcast
+        // subscribers experience lag.
+        sup.send_to_agent(
+            &id,
+            AgentMessage::Task { content: "finish quickly".into(), from: None },
+        )
+        .await
+        .unwrap();
+        for i in 0..16 {
+            let _ = sup.event_tx.send(SupervisorEvent::MessageRouted {
+                from: "flood".into(),
+                to: format!("other-{i}"),
+                msg_type: "noise".into(),
+            });
+        }
+
+        let (status, result) = wait_handle.await.unwrap().unwrap();
+        assert_eq!(status, "done", "wait_for_agent must not time out under broadcast lag");
+        assert!(result.is_some());
+    }
+
+    #[tokio::test]
+    async fn non_keep_alive_feedback_publishes_real_result_not_inbox_closed() {
+        let sup = Arc::new(AgentSupervisor::new(32, None));
+        let id = sup.spawn_agent(test_spec("fb-once"), None, None, None, None).await.unwrap();
+
+        sup.send_to_agent(
+            &id,
+            AgentMessage::Feedback {
+                content: "summarize this".into(),
+                from: "peer".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let (status, result) = sup.wait_for_agent(&id, std::time::Duration::from_secs(2)).await.unwrap();
+        assert_eq!(status, "done");
+        let text = result.expect("feedback should produce a result");
+        assert_ne!(text, "Inbox closed", "must not overwrite real feedback result with Inbox closed");
+        assert!(text.contains("summarize this"), "unexpected feedback result: {text}");
+    }
+
+    #[tokio::test]
+    async fn keep_alive_wait_accepts_waiting_snapshot_and_tracks_generations() {
+        let sup = Arc::new(AgentSupervisor::new(32, None));
+        let mut spec = test_spec("ka-gen");
+        spec.keep_alive = true;
+        let id = sup.spawn_agent(spec, None, None, None, None).await.unwrap();
+
+        // Dispatch task 1 and let it finish BEFORE calling wait_for_agent.
+        sup.send_to_agent(&id, AgentMessage::Task { content: "task-one".into(), from: None })
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let (status1, res1) = sup.wait_for_agent(&id, std::time::Duration::from_secs(1)).await.unwrap();
+        assert_eq!(status1, "done", "late waiter must accept completed Waiting snapshot");
+        assert!(res1.as_deref().unwrap_or("").contains("task-one"));
+
+        // Simulate a prior failed completion retained at generation 1, then
+        // dispatch generation 2 and verify wait_for_agent waits for generation 2
+        // instead of returning the stale Error.
+        {
+            let handle = sup.agents.get(&id).unwrap();
+            let _ = handle.completion_tx.send_replace(Some(crate::runner::AgentCompletion {
+                generation: 1,
+                status: AgentStatus::Error,
+                result: "stale error from gen 1".to_string(),
+                terminal: false,
+            }));
+        }
+        if let Some(mut handle) = sup.agents.get_mut(&id) {
+            handle.status = AgentStatus::Error;
+        }
+
+        sup.send_to_agent(&id, AgentMessage::Task { content: "task-two".into(), from: None })
+            .await
+            .unwrap();
+
+        let (status2, res2) = sup.wait_for_agent(&id, std::time::Duration::from_secs(2)).await.unwrap();
+        assert_eq!(status2, "done", "must wait for generation 2 instead of stale gen 1 Error");
+        assert!(
+            res2.as_deref().unwrap_or("").contains("task-two"),
+            "expected task-two result, got: {res2:?}"
+        );
     }
 }

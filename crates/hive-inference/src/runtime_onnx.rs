@@ -3,12 +3,25 @@
 //! Primary use: embedding models (e.g., BGE-small-en-v1.5).
 //! Supports any ONNX model for embeddings.
 
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tokenizers::Tokenizer;
+
+/// Process-global ONNX Runtime environment shared by all `OnnxRuntime` sessions
+/// (`ort` 2.0.0-rc.15 permits only one active `Environment` per process).
+static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+
+fn ort_environment() -> Result<&'static Environment, InferenceError> {
+    ORT_ENV
+        .get_or_init(|| ort::init().build().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| InferenceError::LoadFailed(format!("Failed to initialize ONNX Runtime environment: {e}")))
+}
 
 use crate::runtime::{
     InferenceError, InferenceOutput, InferenceRequest, InferenceRuntime, RuntimeInfo,
@@ -97,7 +110,8 @@ impl InferenceRuntime for OnnxRuntime {
             });
         }
 
-        let session = Session::builder()
+        let env = ort_environment()?;
+        let session = Session::builder(env)
             .map_err(|e| {
                 InferenceError::LoadFailed(format!("Failed to create session builder: {e}"))
             })?

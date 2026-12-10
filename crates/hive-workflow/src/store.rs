@@ -10,6 +10,22 @@ use std::sync::Mutex;
 // WorkflowPersistence trait
 // ---------------------------------------------------------------------------
 
+/// Optional transactional idempotency barrier committed in the same database
+/// transaction as a newly created `WorkflowInstance` (verified by
+/// `TriggerDeduplication.tla`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchIdempotency {
+    /// Event/message trigger dedup entry in `trigger_dedup_v2`.
+    TriggerDedup { definition_name: String, external_id: String },
+    /// Cron schedule cursor advancement in `cron_state_v2`.
+    CronCursor {
+        definition_id: String,
+        definition_version: String,
+        cron_expression: String,
+        scheduled_for_ms: u64,
+    },
+}
+
 /// Abstraction over the persistence layer for workflow definitions and instances.
 ///
 /// All methods are synchronous -- callers use `spawn_blocking` when calling from
@@ -89,6 +105,52 @@ pub trait WorkflowPersistence: Send + Sync {
     /// Create a new workflow instance from a definition snapshot.
     /// Returns the auto-assigned integer row-id.
     fn create_instance(&self, instance: &WorkflowInstance) -> Result<i64, WorkflowError>;
+
+    /// Atomically verify + record `idempotency` and insert `instance` in the
+    /// same transaction. Returns `Ok(Some(id))` if created, or `Ok(None)` if
+    /// already deduplicated.
+    fn create_instance_idempotent(
+        &self,
+        instance: &WorkflowInstance,
+        idempotency: &LaunchIdempotency,
+    ) -> Result<Option<i64>, WorkflowError> {
+        match idempotency {
+            LaunchIdempotency::TriggerDedup { definition_name, external_id } => {
+                if self.is_trigger_seen(definition_name, external_id)? {
+                    return Ok(None);
+                }
+                self.mark_trigger_seen(definition_name, external_id)?;
+                match self.create_instance(instance) {
+                    Ok(id) => Ok(Some(id)),
+                    Err(e) => {
+                        let _ = self.remove_trigger_seen(definition_name, external_id);
+                        Err(e)
+                    }
+                }
+            }
+            LaunchIdempotency::CronCursor {
+                definition_id,
+                definition_version,
+                cron_expression,
+                scheduled_for_ms,
+            } => {
+                if self
+                    .get_cron_last_run(definition_id, definition_version, cron_expression)?
+                    .is_some_and(|last| last >= *scheduled_for_ms)
+                {
+                    return Ok(None);
+                }
+                let id = self.create_instance(instance)?;
+                self.set_cron_last_run(
+                    definition_id,
+                    definition_version,
+                    cron_expression,
+                    *scheduled_for_ms,
+                )?;
+                Ok(Some(id))
+            }
+        }
+    }
 
     /// Update an existing instance's mutable fields.
     fn update_instance(&self, instance: &WorkflowInstance) -> Result<(), WorkflowError>;
@@ -1124,6 +1186,117 @@ impl WorkflowPersistence for SqliteWorkflowStore {
 
         tx.commit().map_err(|e| WorkflowError::Store(e.to_string()))?;
         Ok(rowid)
+    }
+
+    fn create_instance_idempotent(
+        &self,
+        instance: &WorkflowInstance,
+        idempotency: &LaunchIdempotency,
+    ) -> Result<Option<i64>, WorkflowError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| WorkflowError::Store(e.to_string()))?;
+
+        match idempotency {
+            LaunchIdempotency::TriggerDedup { definition_name, external_id } => {
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO trigger_dedup_v2 (definition_id, external_id, created_at_ms)
+                     VALUES (?1, ?2, ?3)",
+                    params![definition_name, external_id, now_ms()],
+                )?;
+                if inserted == 0 {
+                    return Ok(None);
+                }
+            }
+            LaunchIdempotency::CronCursor {
+                definition_id,
+                definition_version,
+                cron_expression,
+                scheduled_for_ms,
+            } => {
+                let existing: Option<u64> = tx
+                    .query_row(
+                        "SELECT last_run_ms FROM cron_state_v2
+                         WHERE definition_id = ?1 AND definition_version = ?2 AND cron_expression = ?3",
+                        params![definition_id, definition_version, cron_expression],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if existing.is_some_and(|last| last >= *scheduled_for_ms) {
+                    return Ok(None);
+                }
+                tx.execute(
+                    "INSERT INTO cron_state_v2 (definition_id, definition_version, cron_expression, last_run_ms)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(definition_id, definition_version, cron_expression)
+                     DO UPDATE SET last_run_ms = excluded.last_run_ms",
+                    params![definition_id, definition_version, cron_expression, scheduled_for_ms],
+                )?;
+            }
+        }
+
+        let def_snapshot = serde_json::to_string(&instance.definition)?;
+        let variables = serde_json::to_string(&instance.variables)?;
+        let permissions = serde_json::to_string(&instance.permissions)?;
+        let active_loops = if instance.active_loops.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&instance.active_loops)?)
+        };
+        let status =
+            serde_json::to_value(instance.status)?.as_str().unwrap_or("pending").to_string();
+        let mode = serde_json::to_value(instance.definition.mode)?
+            .as_str()
+            .unwrap_or("background")
+            .to_string();
+        let goto_activated_steps = serde_json::to_string(&instance.goto_activated_steps)
+            .unwrap_or_else(|_| "[]".to_string());
+        let goto_source_steps =
+            serde_json::to_string(&instance.goto_source_steps).unwrap_or_else(|_| "[]".to_string());
+        let execution_mode = serde_json::to_value(instance.execution_mode)
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "normal".to_string());
+
+        tx.execute(
+            "INSERT INTO workflow_instances
+             (definition_name, definition_version, definition_snapshot,
+              mode, status, variables, parent_session_id, parent_agent_id, trigger_step_id,
+              permissions, workspace_path, created_at_ms, updated_at_ms,
+              completed_at_ms, output, error, resolved_result_message, active_loops,
+              goto_activated_steps, goto_source_steps, execution_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            params![
+                instance.definition.name,
+                instance.definition.version,
+                def_snapshot,
+                mode,
+                status,
+                variables,
+                instance.parent_session_id,
+                instance.parent_agent_id,
+                instance.trigger_step_id,
+                permissions,
+                instance.workspace_path,
+                instance.created_at_ms,
+                instance.updated_at_ms,
+                instance.completed_at_ms,
+                instance.output.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
+                instance.error,
+                instance.resolved_result_message,
+                active_loops,
+                goto_activated_steps,
+                goto_source_steps,
+                execution_mode,
+            ],
+        )?;
+
+        let rowid = tx.last_insert_rowid();
+        for (step_id, state) in &instance.step_states {
+            save_step_state_on(&tx, rowid, step_id, state)?;
+        }
+
+        tx.commit().map_err(|e| WorkflowError::Store(e.to_string()))?;
+        Ok(Some(rowid))
     }
 
     fn update_instance(&self, instance: &WorkflowInstance) -> Result<(), WorkflowError> {
@@ -2317,6 +2490,45 @@ mod tests {
             inst.id = id;
             inner.instances.insert(id, inst);
             Ok(id)
+        }
+
+        fn create_instance_idempotent(
+            &self,
+            instance: &WorkflowInstance,
+            idempotency: &LaunchIdempotency,
+        ) -> Result<Option<i64>, WorkflowError> {
+            let mut inner = self.inner.lock().unwrap();
+            match idempotency {
+                LaunchIdempotency::TriggerDedup { definition_name, external_id } => {
+                    let key = (definition_name.clone(), external_id.clone());
+                    if inner.trigger_dedup.contains_key(&key) {
+                        return Ok(None);
+                    }
+                    inner.trigger_dedup.insert(key, now_ms());
+                }
+                LaunchIdempotency::CronCursor {
+                    definition_id,
+                    definition_version,
+                    cron_expression,
+                    scheduled_for_ms,
+                } => {
+                    let key = (
+                        definition_id.clone(),
+                        definition_version.clone(),
+                        cron_expression.clone(),
+                    );
+                    if inner.cron_state.get(&key).is_some_and(|last| *last >= *scheduled_for_ms) {
+                        return Ok(None);
+                    }
+                    inner.cron_state.insert(key, *scheduled_for_ms);
+                }
+            }
+            let id = inner.next_instance_id;
+            inner.next_instance_id += 1;
+            let mut inst = instance.clone();
+            inst.id = id;
+            inner.instances.insert(id, inst);
+            Ok(Some(id))
         }
 
         fn update_instance(&self, instance: &WorkflowInstance) -> Result<(), WorkflowError> {
